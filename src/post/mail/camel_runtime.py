@@ -935,8 +935,17 @@ class CamelRuntimePool:
             runtime.kill(notify_died=notify_died)
 
     def shutdown_all(self) -> None:
+        """Stop every helper at once, so one slow helper delays only itself (#561)."""
         with self._lock:
             runtimes = list(self._runtimes.values())
             self._runtimes.clear()
-        for runtime in runtimes:
-            runtime.shutdown()
+        threads = [
+            threading.Thread(
+                target=runtime.shutdown, daemon=True, name="camel-helper-shutdown"
+            )
+            for runtime in runtimes
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()

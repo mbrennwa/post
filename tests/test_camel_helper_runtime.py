@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -176,6 +178,89 @@ _FAKE_HELPER = textwrap.dedent(
             )
     """
 )
+
+
+# The real helper loop, with the mail service stubbed so no account is touched.
+_STUB_MAIL_HELPER = textwrap.dedent(
+    """
+    import types
+    from post.mail import camel_helper, camel_paths
+
+    camel_paths.configure_helper_camel_dirs = lambda uid: ("unused", "unused")
+    camel_helper._build_mail_service = lambda uid: types.SimpleNamespace()
+    raise SystemExit(camel_helper.main(["--account-uid", "stub-account"]))
+    """
+)
+
+
+class CamelHelperExitTests(unittest.TestCase):
+    """An idle helper must exit cleanly while its stdin reader waits (#561)."""
+
+    def _start_helper(self) -> subprocess.Popen:
+        env = os.environ.copy()
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _STUB_MAIL_HELPER],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            bufsize=0,
+        )
+
+        def cleanup() -> None:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                stream.close()
+
+        self.addCleanup(cleanup)
+        ready = read_message(proc.stdout)
+        assert ready is not None
+        self.assertEqual(ready["type"], "ready")
+        return proc
+
+    def _assert_clean_exit(self, proc: subprocess.Popen) -> None:
+        returncode = proc.wait(timeout=10.0)
+        stderr = proc.stderr.read().decode("utf-8", errors="replace")
+        self.assertEqual(returncode, 0, stderr)
+        self.assertNotIn("Fatal Python error", stderr)
+
+    def test_shutdown_message_exits_cleanly(self) -> None:
+        proc = self._start_helper()
+        write_message(proc.stdin, {"type": "shutdown", "id": "shutdown"})
+        reply = read_message(proc.stdout)
+        assert reply is not None
+        self.assertEqual(reply["type"], "bye")
+        self._assert_clean_exit(proc)
+
+    def test_closed_stdin_exits_cleanly(self) -> None:
+        proc = self._start_helper()
+        proc.stdin.close()
+        self._assert_clean_exit(proc)
+
+
+class CamelPoolShutdownTests(unittest.TestCase):
+    def test_shutdown_all_stops_helpers_in_parallel(self) -> None:
+        """One slow helper must not delay stopping the others (#561)."""
+        barrier = threading.Barrier(3, timeout=2.0)
+        stopped: list[str] = []
+        pool = CamelRuntimePool()
+        for uid in ("acct-a", "acct-b", "acct-c"):
+
+            def shutdown(uid: str = uid) -> None:
+                # Passes only when all three shutdowns are in progress at once.
+                barrier.wait()
+                stopped.append(uid)
+
+            pool._runtimes[uid] = mock.Mock(shutdown=shutdown)
+
+        pool.shutdown_all()
+
+        self.assertEqual(sorted(stopped), ["acct-a", "acct-b", "acct-c"])
+        self.assertEqual(pool._runtimes, {})
 
 
 class CamelIpcTests(unittest.TestCase):
