@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import warnings
 
@@ -92,6 +93,10 @@ def _finish_main_window(
 def _ensure_main_window(application: Adw.Application) -> MainWindow | None:
     for win in application.get_windows():
         if isinstance(win, MainWindow):
+            if win._shutdown_in_progress:
+                # Hidden and tearing down mail: start over once it is gone (#561).
+                application._post_relaunch_requested = True  # type: ignore[attr-defined]
+                return None
             win.present()
             return win
 
@@ -213,6 +218,16 @@ class PostApplication(Adw.Application):
         return 0
 
 
+def _relaunch(mailtos: list[str]) -> None:
+    """Replace this process with a fresh Post (#561).
+
+    Used when Post is opened again while the previous window is still shutting
+    down. A new process does not inherit the torn-down mail threads.
+    """
+    log.info("starting Post again after shutdown")
+    os.execv(sys.executable, [sys.executable, "-m", "post.main", *mailtos])
+
+
 def main() -> int:
     # Always-on rotating file log under XDG state (~/.local/state/post/post.log).
     # POST_LOG_LEVEL=DEBUG enables mail I/O task tracing (io_thread, eds send path)
@@ -232,4 +247,7 @@ def main() -> int:
     )
 
     app = PostApplication()
-    return app.run(sys.argv)
+    status = app.run(sys.argv)
+    if getattr(app, "_post_relaunch_requested", False):
+        _relaunch(getattr(app, "_pending_mailtos", None) or [])
+    return status

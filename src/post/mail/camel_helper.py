@@ -364,7 +364,10 @@ def main(argv: list[str] | None = None) -> int:
         log.exception("failed to connect MailService in helper")
         return 1
 
-    stdin = sys.stdin.buffer
+    # Unbuffered: the stdin reader thread is still blocked in ``read`` when the
+    # helper returns after ``shutdown``. A buffered reader holds a lock there,
+    # which made Python wait about a second and then abort at exit (#561).
+    stdin = sys.stdin.buffer.raw
     stdout = sys.stdout.buffer
     try:
         from post.mail.eds import set_helper_event_sink
