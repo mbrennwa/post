@@ -1218,6 +1218,9 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def _on_close_request(self, *_args) -> bool:
+        if self._shutdown_in_progress:
+            return True
+
         if self._mail.outbound_sends_pending():
             self._set_status(
                 "Sending message… Post will close when sending finishes."
@@ -1420,8 +1423,9 @@ class MainWindow(Adw.ApplicationWindow):
         self._stop_sync_watcher()
         self._persist_window_state()
         self._close_auxiliary_windows()
-        self.set_sensitive(False)
-        self._set_status("Closing…")
+        # Disappear now; mail shutdown can take a while (#561). The window
+        # stays registered, which keeps the application alive until then.
+        self.set_visible(False)
         # Wait/flush on a worker so GTK keeps pumping (#443).
         self._mail.shutdown_async(self._complete_destroy_after_shutdown)
         return False
@@ -1440,17 +1444,6 @@ class MainWindow(Adw.ApplicationWindow):
             window.force_close()
         for window in list(self._reader_windows):
             window.destroy()
-
-    def _finish_close(self) -> bool:
-        """Legacy sync cleanup; prefer :meth:`_destroy_after_close_cleanup` (#443)."""
-        self._stop_send_delay_tick()
-        self._stop_sync_watcher()
-        try:
-            self._mail.shutdown_sync()
-        except Exception:
-            log.exception("Failed to flush mail changes on exit")
-        self._persist_window_state()
-        return False
 
     def _setup_delete_shortcut(self) -> None:
         for widget in (self, self._message_list_view.list_view):
