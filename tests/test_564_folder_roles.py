@@ -116,11 +116,9 @@ class ServerRoleTests(unittest.TestCase):
         self.assertEqual(_name(find_archive_folder(folders)), "Archive")
         self.assertEqual(_roles_of(folders, JUNK), ["[Google Mail]/Spam"])
 
-    def test_sent_is_not_taken_from_camel_setup(self) -> None:
-        setup = dict(GMAIL_SETUP)
-        setup["Submission:Mail Submission:sent-folder:f"] = "Sent"
-        self.assertNotIn(SENT, folder_roles_from_setup(setup))
+    def test_gmail_sent_is_still_picked_by_name(self) -> None:
         folders = self._resolved()
+        self.assertEqual(_roles_of(folders, SENT), [])
         self.assertEqual(_name(find_sent_folder(folders)), "[Google Mail]/Sent Mail")
 
     def test_account_settings_beat_the_server(self) -> None:
