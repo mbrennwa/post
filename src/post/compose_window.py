@@ -1748,6 +1748,8 @@ class ComposeWindow(Adw.Window):
         self._update_save_draft_enabled()
 
     def _prefill_fields_impl(self) -> None:
+        # (In-Reply-To, References) of a reopened message, kept as stored.
+        self._stored_thread_headers: tuple[str | None, str | None] = (None, None)
         account = self._selected_account()
         signature = get_account_signature(account.uid)
         if self._mode in ("reply", "reply-all") and self._reply_to is not None:
@@ -1827,6 +1829,10 @@ class ComposeWindow(Adw.Window):
             self._place_body_cursor_at_start()
         elif self._mode == "draft" and self._draft_message is not None:
             msg = self._draft_message
+            self._stored_thread_headers = (
+                msg.get("in_reply_to"),
+                msg.get("references"),
+            )
             if msg.get("to"):
                 self._to_entry.set_text(str(msg["to"]))
             if msg.get("cc"):
@@ -1855,6 +1861,10 @@ class ComposeWindow(Adw.Window):
                 self._refresh_attachments_ui()
         elif self._mode == "send-again" and self._draft_message is not None:
             msg = self._draft_message
+            self._stored_thread_headers = (
+                msg.get("in_reply_to"),
+                msg.get("references"),
+            )
             if msg.get("to"):
                 self._to_entry.set_text(str(msg["to"]))
             if msg.get("cc"):
@@ -1876,6 +1886,7 @@ class ComposeWindow(Adw.Window):
             self._quoted_plain_expected = ""
         elif self._mode == "outbox" and self._outbox_queue_id is not None:
             queued = load_queued_outbound_message(self._outbox_queue_id)
+            self._stored_thread_headers = (queued.in_reply_to, queued.references)
             if queued.to:
                 self._to_entry.set_text(format_address_list(queued.to))
             if queued.cc:
@@ -2269,10 +2280,9 @@ class ComposeWindow(Adw.Window):
                 in_reply_to,
                 self._reply_to.get("references"),
             )
-        elif self._mode == "draft" and self._draft_message is not None:
-            in_reply_to = normalize_in_reply_to(self._draft_message.get("message_id"))
-            references = normalize_references_header(
-                self._draft_message.get("references"),
+        elif self._mode in ("draft", "send-again", "outbox"):
+            in_reply_to, references = map(
+                normalize_references_header, self._stored_thread_headers
             )
 
         return (

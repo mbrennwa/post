@@ -13295,6 +13295,9 @@ class MailService:
         if not result.get("message_id") and hasattr(mime, "get_message_id"):
             result["message_id"] = mime.get_message_id()
         if hasattr(mime, "get_header"):
+            in_reply_to = mime.get_header("In-Reply-To")
+            if in_reply_to:
+                result["in_reply_to"] = normalize_references_header(in_reply_to)
             references = mime.get_header("References")
             if references:
                 result["references"] = normalize_references_header(references)
