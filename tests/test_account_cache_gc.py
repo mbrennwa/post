@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 from post.mail import correspondent_cache
 from post.mail import folder_index_cache
+from post.mail import folder_role_cache
 from post.mail import folder_status_cache
 from post.mail.account_cache_gc import drop_orphan_account_caches
 from post.mail.correspondents import Correspondent
@@ -29,6 +30,7 @@ class DropOrphanAccountCachesTests(unittest.TestCase):
             patch.object(folder_index_cache, "_CACHE_ROOT", self._index_root),
             patch.object(folder_status_cache, "_CACHE_ROOT", self._status_root),
             patch.object(correspondent_cache, "_CACHE_ROOT", self._corr_root),
+            patch.object(folder_role_cache, "_CACHE_ROOT", root / "folder-roles"),
         ]
         for item in self._patches:
             item.start()
@@ -39,6 +41,7 @@ class DropOrphanAccountCachesTests(unittest.TestCase):
         self._tmpdir.cleanup()
 
     def _seed(self, account_uid: str) -> None:
+        folder_role_cache.save(account_uid, {3072: "Bin"})
         folder_index_cache.save(
             account_uid, "INBOX", [{"uid": "1"}], unread=0, total=1
         )
@@ -71,6 +74,8 @@ class DropOrphanAccountCachesTests(unittest.TestCase):
         self.assertFalse((self._index_root / "dead").exists())
         self.assertFalse((self._status_root / "dead").exists())
         self.assertFalse((self._corr_root / "dead").exists())
+        self.assertEqual(folder_role_cache.load("live"), {3072: "Bin"})
+        self.assertEqual(folder_role_cache.load("dead"), {})
 
     def test_empty_live_set_drops_all_cached_uids(self) -> None:
         self._seed("dead")

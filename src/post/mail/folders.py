@@ -184,48 +184,19 @@ def find_trash_folder(
     type_mask: int,
 ) -> dict | None:
     """Return the best trash folder, preferring real IMAP folders over virtual ones."""
-    name_fallbacks = frozenset(
-        {
-            "trash",
-            "deleted",
-            "bin",
-            "deleted items",
-            "deleted messages",
-        }
-    )
-    real: list[dict] = []
-    virtual: list[dict] = []
-
-    for folder in folders:
-        full_name = folder.get("full_name") or ""
-        display = (folder.get("display_name") or "").strip().lower()
-        base = full_name.rsplit("/", 1)[-1].lower()
-        matches = (
-            folder_matches_type(folder, trash_type, type_mask=type_mask)
-            or display in name_fallbacks
-            or base in name_fallbacks
-        )
-        if not matches:
-            continue
-        if is_virtual_folder(full_name):
-            virtual.append(folder)
-        else:
-            real.append(folder)
-
-    if real:
-        for folder in real:
-            if folder_matches_type(folder, trash_type, type_mask=type_mask):
-                return folder
-        return real[0]
-
-    if virtual:
-        return virtual[0]
-
-    return find_folder_by_type(
+    real = find_folder_by_role(
         folders,
         trash_type,
         type_mask=type_mask,
-        name_fallbacks=name_fallbacks,
+        name_preference=_TRASH_NAME_PREFERENCE,
+    )
+    if real is not None:
+        return real
+    return find_folder_by_type(
+        [f for f in folders if is_virtual_folder(f.get("full_name"))],
+        trash_type,
+        type_mask=type_mask,
+        name_fallbacks=frozenset(_TRASH_NAME_PREFERENCE),
     )
 
 
@@ -260,11 +231,10 @@ def resolve_move_menu_state(
     trash_type: int,
     type_mask: int,
 ) -> dict[str, str | bool | None]:
-    archive_info = find_folder_by_type(
+    archive_info = find_archive_folder(
         folders,
-        archive_type,
+        archive_type=archive_type,
         type_mask=type_mask,
-        name_fallbacks=frozenset({"archive", "archives"}),
     )
     trash_info = find_trash_folder(
         folders,
@@ -305,9 +275,24 @@ def find_folder_by_type(
     return None
 
 
+_TYPE_MASK = 64512  # Camel.FOLDER_TYPE_MASK
+_TYPE_INBOX = 1024  # Camel.FolderInfoFlags.TYPE_INBOX
+_TYPE_TRASH = 3072  # Camel.FolderInfoFlags.TYPE_TRASH
+_TYPE_JUNK = 4096  # Camel.FolderInfoFlags.TYPE_JUNK
 _TYPE_SENT = 5120  # Camel.FolderInfoFlags.TYPE_SENT
+_TYPE_ARCHIVE = 11264  # Camel.FolderInfoFlags.TYPE_ARCHIVE
 _TYPE_DRAFTS = 12288  # Camel.FolderInfoFlags.TYPE_DRAFTS
-_DRAFTS_NAME_FALLBACKS = frozenset({"drafts", "draft"})
+# When neither the account nor the server names a folder, the first name wins.
+_TRASH_NAME_PREFERENCE = (
+    "deleted items",
+    "trash",
+    "bin",
+    "deleted messages",
+    "deleted",
+)
+_DRAFTS_NAME_PREFERENCE = ("drafts", "draft")
+_ARCHIVE_NAME_PREFERENCE = ("archive", "archives")
+_DRAFTS_NAME_FALLBACKS = frozenset(_DRAFTS_NAME_PREFERENCE)
 _SENT_NAME_FALLBACKS = frozenset({"sent", "sent items", "sent mail", "sent messages"})
 _JUNK_NAME_FALLBACKS = frozenset({"junk", "spam"})
 
@@ -320,6 +305,7 @@ def _folder_matches_name_fallbacks(
     base = full.rsplit("/", 1)[-1]
     return display in fallbacks or base in fallbacks
 
+
 _SYSTEM_FOLDER_TYPES: tuple[int, ...] = (
     1024,   # TYPE_INBOX
     _TYPE_SENT,
@@ -328,6 +314,134 @@ _SYSTEM_FOLDER_TYPES: tuple[int, ...] = (
     _TYPE_DRAFTS,
     11264,  # TYPE_ARCHIVE
 )
+
+
+def find_folder_by_role(
+    folders: list[dict],
+    folder_type: int,
+    *,
+    type_mask: int,
+    name_preference: tuple[str, ...],
+) -> dict | None:
+    """Find a selectable folder by its role, else by name in preference order."""
+    selectable = [
+        folder
+        for folder in folders
+        if folder.get("full_name") and folder_can_contain_messages(folder)
+    ]
+    marked = find_folder_by_type(selectable, folder_type, type_mask=type_mask)
+    if marked is not None:
+        return marked
+    for name in name_preference:
+        found = find_folder_by_type(
+            selectable,
+            folder_type,
+            type_mask=type_mask,
+            name_fallbacks=frozenset({name}),
+        )
+        if found is not None:
+            return found
+    return None
+
+
+def find_drafts_folder(
+    folders: list[dict], *, type_mask: int = _TYPE_MASK
+) -> dict | None:
+    """Return the one folder new drafts are saved to."""
+    return find_folder_by_role(
+        folders,
+        _TYPE_DRAFTS,
+        type_mask=type_mask,
+        name_preference=_DRAFTS_NAME_PREFERENCE,
+    )
+
+
+def find_archive_folder(
+    folders: list[dict],
+    *,
+    archive_type: int = _TYPE_ARCHIVE,
+    type_mask: int = _TYPE_MASK,
+) -> dict | None:
+    """Return the folder Archive moves messages to."""
+    return find_folder_by_role(
+        folders,
+        archive_type,
+        type_mask=type_mask,
+        name_preference=_ARCHIVE_NAME_PREFERENCE,
+    )
+
+
+# ``Camel.Store.initial_setup_sync`` keys for the roles Post takes from it. Each
+# value is the folder the server marks, or Camel's own name guess. Sent is left
+# out on purpose: its guess would override the ranking in ``find_sent_folder``.
+_SETUP_KEY_ROLES = {
+    "Backend:Imapx Backend:real-trash-path:s": _TYPE_TRASH,
+    "Backend:Imapx Backend:real-junk-path:s": _TYPE_JUNK,
+    "Submission:Mail Composition:drafts-folder:f": _TYPE_DRAFTS,
+    "Account:Mail Account:archive-folder:f": _TYPE_ARCHIVE,
+}
+
+
+def folder_roles_from_setup(setup: dict[str, str]) -> dict[int, str]:
+    """Map folder types to folder names from a Camel initial-setup result."""
+    return {
+        folder_type: setup[key]
+        for key, folder_type in _SETUP_KEY_ROLES.items()
+        if setup.get(key)
+    }
+
+
+def configured_folder_roles(
+    *, drafts: str | None, archive: str | None
+) -> dict[int, str]:
+    """Map folder types to the folders chosen in the account settings."""
+    chosen = {_TYPE_DRAFTS: drafts, _TYPE_ARCHIVE: archive}
+    return {folder_type: name for folder_type, name in chosen.items() if name}
+
+
+def apply_folder_roles(
+    folders: list[dict],
+    *,
+    configured: dict[int, str],
+    server: dict[int, str],
+) -> list[dict]:
+    """Return *folders* with each folder role written into ``flags``.
+
+    A folder chosen in the account settings wins. Otherwise a role Camel already
+    set stays (on IMAP: a configured Trash or Junk folder), and only a role that
+    no folder has is taken from the server.
+    """
+    result = [dict(folder) for folder in folders]
+    selectable = {
+        folder["full_name"]: folder
+        for folder in result
+        if folder.get("full_name") and folder_can_contain_messages(folder)
+    }
+
+    def role_of(folder: dict) -> int:
+        return int(folder.get("flags") or 0) & _TYPE_MASK
+
+    def set_role(folder: dict, folder_type: int) -> None:
+        flags = int(folder.get("flags") or 0) & ~_TYPE_MASK
+        folder["flags"] = flags | folder_type
+
+    for folder_type, name in configured.items():
+        target = selectable.get(name)
+        if target is None or role_of(target) == _TYPE_INBOX:
+            continue
+        for folder in selectable.values():
+            if role_of(folder) == folder_type:
+                set_role(folder, 0)
+        set_role(target, folder_type)
+
+    for folder_type, name in server.items():
+        if any(role_of(folder) == folder_type for folder in selectable.values()):
+            continue
+        target = selectable.get(name)
+        if target is not None and not role_of(target):
+            set_role(target, folder_type)
+
+    return result
 
 
 def is_drafts_folder(folder: dict, *, type_mask: int = 64512) -> bool:
@@ -369,29 +483,12 @@ def find_sent_folder(
     folders: list[dict], *, allow_name_fallback: bool = True
 ) -> dict | None:
     """Find the account's selectable Sent folder, preferring its server role."""
-    selectable = [
-        folder
-        for folder in folders
-        if folder.get("full_name") and folder_can_contain_messages(folder)
-    ]
-    marked = find_folder_by_type(
-        selectable,
+    return find_folder_by_role(
+        folders,
         _TYPE_SENT,
-        type_mask=64512,
-        name_fallbacks=None,
+        type_mask=_TYPE_MASK,
+        name_preference=_SENT_NAME_PREFERENCE if allow_name_fallback else (),
     )
-    if marked is not None or not allow_name_fallback:
-        return marked
-    for name in _SENT_NAME_PREFERENCE:
-        found = find_folder_by_type(
-            selectable,
-            _TYPE_SENT,
-            type_mask=64512,
-            name_fallbacks=frozenset({name}),
-        )
-        if found is not None:
-            return found
-    return None
 
 
 def is_sent_folder_name(

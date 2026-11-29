@@ -9,13 +9,14 @@ import logging
 
 from . import correspondent_cache
 from . import folder_index_cache
+from . import folder_role_cache
 from . import folder_status_cache
 
 log = logging.getLogger(__name__)
 
 
 def drop_orphan_account_caches(live_uids: set[str]) -> list[str]:
-    """Remove folder-index / folder-status / correspondents dirs not in ``live_uids``.
+    """Remove per-account cache dirs not in ``live_uids``.
 
     Does not migrate or rename. An empty ``live_uids`` drops every cached uid;
     callers must skip this helper when the EDS listing failed.
@@ -24,6 +25,7 @@ def drop_orphan_account_caches(live_uids: set[str]) -> list[str]:
         set(folder_index_cache.cached_account_uids())
         | set(folder_status_cache.cached_account_uids())
         | set(correspondent_cache.cached_account_uids())
+        | set(folder_role_cache.cached_account_uids())
     )
     dropped: list[str] = []
     for account_uid in sorted(cached):
@@ -33,5 +35,6 @@ def drop_orphan_account_caches(live_uids: set[str]) -> list[str]:
         folder_index_cache.invalidate_account(account_uid)
         folder_status_cache.invalidate_account(account_uid)
         correspondent_cache.invalidate_account(account_uid)
+        folder_role_cache.invalidate_account(account_uid)
         dropped.append(account_uid)
     return dropped

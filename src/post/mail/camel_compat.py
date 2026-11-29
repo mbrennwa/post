@@ -52,11 +52,13 @@ REQUIRED_GI_METHODS: dict[str, tuple[str, ...]] = {
         "delete_folder_sync",
         "get_folder_info_sync",
         "get_folder_sync",
+        "initial_setup_sync",
         "rename_folder_sync",
         "synchronize_sync",
     ),
     "OfflineStore": (
         "dup_downsync_folders",
+        "get_online",
         "set_online_sync",
     ),
     "Session": (

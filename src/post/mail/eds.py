@@ -41,6 +41,7 @@ from gi.repository import Camel, EDataServer, GLib, Gio
 
 from . import correspondent_cache
 from . import folder_index_cache
+from . import folder_role_cache
 from . import folder_status_cache
 from . import graph_folder_counts
 from .lane_dispatch import (
@@ -190,11 +191,16 @@ from .correspondents import (
     folder_feeds_correspondents,
 )
 from .folders import (
+    apply_folder_roles,
+    configured_folder_roles,
+    find_archive_folder,
+    find_drafts_folder,
     find_folder_by_type,
     find_sent_folder,
     find_trash_folder,
     folder_can_contain_messages,
     folder_name_from_uri,
+    folder_roles_from_setup,
     guess_inbox_name,
     is_post_outbox_folder,
     is_sent_folder_name,
@@ -958,6 +964,10 @@ class MailService:
         default_factory=dict, init=False
     )
     _folder_tree_cache: dict[str, list[dict]] = field(default_factory=dict, init=False)
+    # Folder roles Camel reported per account while connected (#564).
+    _server_folder_roles: dict[str, dict[int, str]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _network_available: bool = field(default=True, init=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _password_prompt: PasswordPromptCallback | None = field(default=None, init=False)
@@ -3344,6 +3354,7 @@ class MailService:
             self._correspondent_folder_stats.clear()
             self._correspondent_stamps.clear()
             self._folder_tree_cache.clear()
+            self._server_folder_roles.clear()
             self._accounts_by_uid.clear()
             self._session = None
             registry = source_registry_new_sync(
@@ -3770,6 +3781,7 @@ class MailService:
             if transport_uid:
                 self._transports.pop(transport_uid, None)
             self._folder_tree_cache.pop(account_uid, None)
+            self._server_folder_roles.pop(account_uid, None)
             for key in list(self._folder_indexes):
                 if key[0] == account_uid:
                     self._folder_indexes.pop(key, None)
@@ -5556,12 +5568,7 @@ class MailService:
             if cached is not None
             else self._list_folders_unlocked(account_uid, cancellable=cancellable)
         )
-        drafts_info = find_folder_by_type(
-            folders,
-            Camel.FolderInfoFlags.TYPE_DRAFTS,
-            type_mask=Camel.FOLDER_TYPE_MASK,
-            name_fallbacks=frozenset({"drafts", "draft"}),
-        )
+        drafts_info = find_drafts_folder(folders)
         if drafts_info is None:
             return None
         return drafts_info.get("full_name")
@@ -5827,12 +5834,7 @@ class MailService:
                 with self._lock:
                     cached_tree = self._folder_tree_cache.get(account_uid)
                 if cached_tree:
-                    drafts_info = find_folder_by_type(
-                        cached_tree,
-                        Camel.FolderInfoFlags.TYPE_DRAFTS,
-                        type_mask=Camel.FOLDER_TYPE_MASK,
-                        name_fallbacks=frozenset({"drafts", "draft"}),
-                    )
+                    drafts_info = find_drafts_folder(cached_tree)
                     if drafts_info is not None:
                         folder = drafts_info.get("full_name")
             if not folder:
@@ -6230,6 +6232,104 @@ class MailService:
             cancellable=cancellable,
         )
 
+    def _server_folder_roles_unlocked(
+        self,
+        account_uid: str,
+        store: Camel.Store,
+        *,
+        cancellable: Gio.Cancellable | None = None,
+    ) -> dict[int, str]:
+        """Return the IMAP folders the server uses for special roles.
+
+        Camel's folder list does not carry the server's markers (#564), but its
+        initial-setup call reports them while connected. Offline it guesses by
+        name instead, so Post then reuses the last connected answer.
+        """
+        backend = str(self._backend_for_account(account_uid) or "").lower()
+        if backend not in {"imap", "imapx"}:
+            return {}
+        with self._lock:
+            known = self._server_folder_roles.get(account_uid)
+        if known is not None:
+            return known
+        connected = (
+            self._network_available
+            and store.get_connection_status()
+            == Camel.ServiceConnectionStatus.CONNECTED
+            and store.get_online()
+        )
+        if connected:
+            try:
+                ok, setup = store.initial_setup_sync(cancellable)
+            except GLib.Error as exc:
+                log.warning(
+                    "Could not read the special folders of account %s: %s",
+                    account_uid,
+                    exc.message,
+                )
+                ok, setup = False, None
+            roles = folder_roles_from_setup(setup or {}) if ok else {}
+            if roles:
+                with self._lock:
+                    self._server_folder_roles[account_uid] = roles
+                folder_role_cache.save(account_uid, roles)
+                return roles
+        return folder_role_cache.load(account_uid)
+
+    def _configured_folder_roles(self, account_uid: str) -> dict[int, str]:
+        """Drafts and Archive folders chosen in the account settings."""
+        try:
+            account = self.get_account(account_uid)
+        except Exception:
+            # Folder listing must still work without the account settings.
+            log.warning(
+                "Could not read the folder settings of account %s",
+                account_uid,
+                exc_info=True,
+            )
+            return {}
+
+        def _folder_name(uri: str | None) -> str | None:
+            name = folder_name_from_uri(uri, store_uid=account_uid)
+            if not name and (
+                account_uid == POST_LOCAL_ACCOUNT_UID
+                or account.backend in LOCAL_BACKENDS
+            ):
+                name = folder_name_from_uri(uri, store_uid=BUILTIN_LOCAL_UID)
+            return name
+
+        drafts: str | None = None
+        archive: str | None = None
+        source = self.registry.ref_source(account_uid)
+        if source is not None and source.has_extension("Mail Account"):
+            extension = source.get_extension("Mail Account")
+            archive = _folder_name(extension.dup_archive_folder())
+        identity = (
+            self.registry.ref_source(account.identity_uid)
+            if account.identity_uid
+            else None
+        )
+        if identity is not None and identity.has_extension("Mail Composition"):
+            extension = identity.get_extension("Mail Composition")
+            drafts = _folder_name(extension.dup_drafts_folder())
+        return configured_folder_roles(drafts=drafts, archive=archive)
+
+    def _apply_folder_roles_unlocked(
+        self,
+        account_uid: str,
+        store: Camel.Store,
+        folders: list[dict],
+        *,
+        cancellable: Gio.Cancellable | None = None,
+    ) -> list[dict]:
+        return apply_folder_roles(
+            folders,
+            configured=self._configured_folder_roles(account_uid),
+            server=self._server_folder_roles_unlocked(
+                account_uid, store, cancellable=cancellable
+            ),
+        )
+
     def _list_folders_from_local_store_unlocked(
         self, account_uid: str
     ) -> list[dict]:
@@ -6245,7 +6345,9 @@ class MailService:
                 walk_folder_info(root, folders)
                 result = [folder for folder in folders if folder.get("full_name")]
                 if result:
-                    return result
+                    return self._apply_folder_roles_unlocked(
+                        account_uid, store, result
+                    )
         except GLib.Error as exc:
             if not is_network_unavailable_error(exc):
                 log.debug(
@@ -6285,7 +6387,9 @@ class MailService:
                         }
                     )
                 if local_folders:
-                    return local_folders
+                    return self._apply_folder_roles_unlocked(
+                        account_uid, store, local_folders
+                    )
 
         for inbox_candidate in ("INBOX", "Inbox", "inbox"):
             try:
@@ -6386,6 +6490,13 @@ class MailService:
             folders: list[dict] = []
             walk_folder_info(root, folders)
             result = [f for f in folders if f.get("full_name")]
+            result = self._apply_folder_roles_unlocked(
+                account_uid, store, result, cancellable=cancellable
+            )
+            if cancellable is not None and cancellable.is_cancelled():
+                # The roles may be incomplete, so do not cache this tree.
+                search_trace("folder_list_cancelled", account=account_uid)
+                return list(cached) if cached is not None else result
             result = _merge_heavy_folder_status_into_tree(account_uid, result)
             with self._lock:
                 self._folder_tree_cache[account_uid] = _merge_heavy_folder_status_into_tree(account_uid, result)
@@ -6792,6 +6903,7 @@ class MailService:
                 self._folder_indexes.pop(key, None)
         for old_name in old_folder_names:
             self._folder_indexes.pop((account_uid, old_name), None)
+        self._server_folder_roles.pop(account_uid, None)
         self._forget_correspondent_index(account_uid)
         folder_index_cache.invalidate_account(account_uid)
         correspondent_cache.invalidate(account_uid)
@@ -13644,12 +13756,7 @@ class MailService:
     ) -> dict[str, Any]:
         store = self._store_for_transfer_unlocked(account_uid)
         folders = self._folders_for_transfer_unlocked(account_uid)
-        archive_info = find_folder_by_type(
-            folders,
-            Camel.FolderInfoFlags.TYPE_ARCHIVE,
-            type_mask=Camel.FOLDER_TYPE_MASK,
-            name_fallbacks=frozenset({"archive", "archives"}),
-        )
+        archive_info = find_archive_folder(folders)
         if archive_info is None:
             raise ValueError("Archive folder not found for this account")
 
