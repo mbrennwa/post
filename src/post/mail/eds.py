@@ -482,6 +482,7 @@ def _heavy_progress_from_helper(raw: Any) -> "HeavyFolderIndexProgress":
         if isinstance(remaps, dict)
         else {},
         indexed=int(indexed) if isinstance(indexed, int) else -1,
+        warning=raw.get("warning") if isinstance(raw.get("warning"), str) else "",
     )
 
 
@@ -498,6 +499,8 @@ class HeavyFolderIndexProgress:
     uid_remaps: dict[str, str] = field(default_factory=dict)
     # Summary rows known to Camel. ``messages`` may be only the newest page (#513).
     indexed: int = -1
+    # Nonfatal discovery failure; cached rows and normal refresh remain usable.
+    warning: str = ""
 
 
 # Heavy-folder Graph refresh follows Evolution's model: run refresh_info to
@@ -9945,14 +9948,19 @@ class MailService:
             if on_progress is not None:
                 on_progress(progress)
             return progress
-        return run_on_mail_thread(
-            self._continue_heavy_folder_index_unlocked,
-            account_uid,
-            folder_name,
-            cursor=cursor,
-            allow_refresh=allow_refresh,
-            on_progress=on_progress,
-        )
+        def advance() -> HeavyFolderIndexProgress:
+            progress = self._continue_heavy_folder_index_unlocked(
+                account_uid,
+                folder_name,
+                cursor=cursor,
+                allow_refresh=allow_refresh,
+                on_progress=on_progress,
+            )
+            session = self._heavy_index_sessions.get((account_uid, folder_name), {})
+            progress.warning = session.pop("uid_search_warning", "")
+            return progress
+
+        return run_on_mail_thread(advance)
 
     def _heavy_folder_imap_extra_uids(
         self,
@@ -10001,9 +10009,15 @@ class MailService:
                 "(match-all #t)",
             )
         except Exception as exc:
-            # Background indexing has no result list to put an error in, so
-            # this is a warning (it was a debug line that hid #535).
             session["did_server_uid_search"] = True
+            cancelled = isinstance(exc, GLib.Error) and exc.matches(
+                Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED
+            )
+            if cancelled or is_network_unavailable_error(exc):
+                return []
+            # Keep cached rows and normal refresh fallback, but let the UI
+            # distinguish failed discovery from finding no additional UIDs.
+            session["uid_search_warning"] = "Folder refresh incomplete"
             log.warning(
                 "Heavy-folder UID search failed for %s/%s: %s",
                 account_uid,

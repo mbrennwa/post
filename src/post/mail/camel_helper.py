@@ -208,6 +208,7 @@ def _dispatch(mail: Any, method: str, args: list[Any], kwargs: dict[str, Any]) -
             "done": bool(getattr(result, "done", False)),
             "cursor": dict(getattr(result, "cursor", {}) or {}),
             "uid_remaps": dict(getattr(result, "uid_remaps", {}) or {}),
+            "warning": getattr(result, "warning", ""),
         }
     return result
 
