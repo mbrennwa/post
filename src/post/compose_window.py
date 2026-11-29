@@ -94,9 +94,11 @@ from post.mail.send_errors import (
     user_send_error_message,
 )
 from post.mail.draft_queue import (
+    add_draft_removal,
     is_queued_draft_id,
     load_queued_draft,
     load_queued_draft_attachments,
+    resolve_draft_uid,
 )
 from post.mail.send_queue import (
     load_queued_attachments,
@@ -104,6 +106,7 @@ from post.mail.send_queue import (
     new_outbound_queue_id,
     park_outbound_message,
     persist_outbound_send,
+    remove_queued_outbound_message,
     set_outbound_send_after,
 )
 from post.preferences import (
@@ -243,6 +246,7 @@ def _run_outbound_send_worker(
     request: OutboundSendRequest,
 ) -> None:
     queue_id = request.queue_id or new_outbound_queue_id()
+    draft_left = False
     mail.begin_outbound_send()
     try:
         mail.claim_outbound_delivery(queue_id)
@@ -296,6 +300,11 @@ def _run_outbound_send_worker(
                 )
             return
 
+        # The message is in Outbox now, so it leaves Drafts (#575).
+        draft_left = _record_sent_draft(request)
+        if draft_left and on_draft_saved is not None:
+            GLib.idle_add(_notify_draft_removed, on_draft_saved, request)
+
         request_with_id = replace(request, queue_id=queue_id)
         if on_outbox_changed is not None:
             GLib.idle_add(_notify_outbox_changed, on_outbox_changed)
@@ -311,9 +320,7 @@ def _run_outbound_send_worker(
                 _finish_outbound_send,
                 parent,
                 set_status,
-                on_draft_saved,
                 on_outbox_changed,
-                mail,
                 request_with_id,
                 exc,
                 None,
@@ -329,9 +336,7 @@ def _run_outbound_send_worker(
                 _finish_outbound_send,
                 parent,
                 set_status,
-                on_draft_saved,
                 on_outbox_changed,
-                mail,
                 request_with_id,
                 None,
                 "",  # clear hint; live _send_delay_status owns the countdown
@@ -349,9 +354,7 @@ def _run_outbound_send_worker(
                 _finish_outbound_send,
                 parent,
                 set_status,
-                on_draft_saved,
                 on_outbox_changed,
-                mail,
                 request_with_id,
                 None,
                 exc.user_message,
@@ -363,9 +366,7 @@ def _run_outbound_send_worker(
                 _finish_outbound_send,
                 parent,
                 set_status,
-                on_draft_saved,
                 on_outbox_changed,
-                mail,
                 request_with_id,
                 exc,
                 None,
@@ -376,9 +377,7 @@ def _run_outbound_send_worker(
             _finish_outbound_send,
             parent,
             set_status,
-            on_draft_saved,
             on_outbox_changed,
-            mail,
             request_with_id,
             None,
             None,
@@ -386,6 +385,61 @@ def _run_outbound_send_worker(
     finally:
         mail.end_outbound_send()
         mail.release_outbound_delivery(queue_id)
+        if draft_left:
+            # After delivery, so a slow server delete does not hold it up.
+            mail.process_draft_removals()
+            if on_draft_saved is not None:
+                GLib.idle_add(_notify_draft_removed, on_draft_saved, request)
+
+
+def _record_sent_draft(request: OutboundSendRequest) -> bool:
+    """Note that the draft of a message now in Outbox has to be removed."""
+    if not request.draft_folder or not request.draft_uid:
+        return False
+    try:
+        add_draft_removal(
+            request.draft_account_uid or request.account_uid,
+            request.draft_folder,
+            request.draft_uid,
+        )
+    except OSError:
+        log.warning(
+            "Could not record the draft %s in %r for removal",
+            request.draft_uid,
+            request.draft_folder,
+            exc_info=True,
+        )
+        return False
+    return True
+
+
+def _draft_removed_notification(
+    account_uid: str, folder_name: str, uid: str
+) -> SavedDraftNotification:
+    return SavedDraftNotification(
+        account_uid=account_uid,
+        folder_name=folder_name,
+        uid=uid,
+        previous_uid=uid,
+        subject="",
+        to="",
+        from_label="",
+        has_attachments=False,
+        sort_date=0.0,
+        removed=True,
+    )
+
+
+def _notify_draft_removed(
+    on_draft_saved: OnDraftSaved, request: OutboundSendRequest
+) -> bool:
+    account_uid = request.draft_account_uid or request.account_uid
+    # The list shows the server ID once a queued draft has been uploaded.
+    uid = resolve_draft_uid(account_uid, request.draft_uid) or request.draft_uid
+    on_draft_saved(
+        _draft_removed_notification(account_uid, request.draft_folder, uid)
+    )
+    return False
 
 
 def _show_send_error_toast(parent: Gtk.Window, message: str) -> bool:
@@ -410,9 +464,7 @@ def _schedule_delayed_send(
 def _finish_outbound_send(
     parent: Gtk.Window | None,
     set_status: SetStatus,
-    on_draft_saved: OnDraftSaved | None,
     on_outbox_changed: Callable[[], None] | None,
-    mail: MailService,
     request: OutboundSendRequest,
     error: Exception | None,
     success_status: str | None,
@@ -442,62 +494,6 @@ def _finish_outbound_send(
             on_outbox_changed()
         return False
 
-    if request.draft_folder and request.draft_uid:
-
-        def delete_worker() -> None:
-            try:
-                mail.delete_draft(
-                    request.draft_account_uid or request.account_uid,
-                    request.draft_folder,
-                    request.draft_uid,
-                )
-            except Exception:
-                log.warning(
-                    "Could not delete draft %s in %r after send",
-                    request.draft_uid,
-                    request.draft_folder,
-                    exc_info=True,
-                )
-            GLib.idle_add(
-                _complete_outbound_send_success,
-                set_status,
-                on_draft_saved,
-                on_outbox_changed,
-                success_status,
-                request,
-            )
-
-        mail.submit_interactive("delete_draft_after_send", delete_worker)
-        return False
-
-    _complete_outbound_send_success(
-        set_status, on_draft_saved, on_outbox_changed, success_status, request
-    )
-    return False
-
-
-def _complete_outbound_send_success(
-    set_status: SetStatus,
-    on_draft_saved: OnDraftSaved | None,
-    on_outbox_changed: Callable[[], None] | None,
-    success_status: str | None,
-    request: OutboundSendRequest,
-) -> bool:
-    if on_draft_saved is not None and request.draft_folder and request.draft_uid:
-        on_draft_saved(
-            SavedDraftNotification(
-                account_uid=request.draft_account_uid or request.account_uid,
-                folder_name=request.draft_folder,
-                uid=request.draft_uid,
-                previous_uid=request.draft_uid,
-                subject="",
-                to="",
-                from_label="",
-                has_attachments=False,
-                sort_date=0.0,
-                removed=True,
-            )
-        )
     if on_outbox_changed is not None:
         on_outbox_changed()
     if success_status is not None:
@@ -2364,6 +2360,7 @@ class ComposeWindow(Adw.Window):
             drafts_folder_name=drafts_folder_name,
             attachments=attachments,
             replaces=replaces,
+            outbox_queue_id=self._outbox_queue_id,
         )
 
     def _on_draft_save_watchdog(self, generation: int) -> bool:
@@ -2395,6 +2392,7 @@ class ComposeWindow(Adw.Window):
         drafts_folder_name: str | None,
         attachments: list[ComposeAttachment],
         replaces: dict[str, str] | None,
+        outbox_queue_id: str | None,
     ) -> None:
         error: Exception | None = None
         result: tuple[str, str] | None = None
@@ -2418,9 +2416,20 @@ class ComposeWindow(Adw.Window):
         except Exception as exc:
             log.warning("Save draft failed: %s", exc)
             error = exc
+        else:
+            if outbox_queue_id is not None:
+                # Removed on this thread, so no flush can send it in between.
+                remove_queued_outbound_message(outbox_queue_id)
+                GLib.idle_add(self._on_outbox_item_saved_as_draft)
         GLib.idle_add(
             self._on_save_draft_finished, generation, error, result
         )
+
+    def _on_outbox_item_saved_as_draft(self) -> bool:
+        self._outbox_queue_id = None
+        if self._on_outbox_changed is not None:
+            self._on_outbox_changed()
+        return False
 
     def _on_save_draft_finished(
         self,
@@ -2467,17 +2476,8 @@ class ComposeWindow(Adw.Window):
             )
             if moved and not queued:
                 self._on_draft_saved(
-                    SavedDraftNotification(
-                        account_uid=previous.account_uid,
-                        folder_name=previous.folder,
-                        uid=previous.uid,
-                        previous_uid=previous.uid,
-                        subject="",
-                        to="",
-                        from_label="",
-                        has_attachments=False,
-                        sort_date=0.0,
-                        removed=True,
+                    _draft_removed_notification(
+                        previous.account_uid, previous.folder, previous.uid
                     )
                 )
             self._on_draft_saved(

@@ -220,7 +220,7 @@ def resolve_draft_uid(account_uid: str, uid: str) -> str | None:
 
 
 def add_draft_removal(account_uid: str, folder: str, uid: str) -> None:
-    """Remember a replaced draft that still has to be removed."""
+    """Remember a replaced or sent draft that still has to be removed."""
     _write_json(
         os.path.join(draft_queue_dir(), f"{new_draft_queue_id()}{_REMOVAL_SUFFIX}"),
         {"account_uid": account_uid, "folder": folder, "uid": uid},
@@ -239,6 +239,20 @@ def list_draft_removals() -> list[tuple[str, dict[str, str]]]:
         if reference is not None:
             removals.append((name.removesuffix(_REMOVAL_SUFFIX), reference))
     return removals
+
+
+def pending_draft_removal_uids(account_uid: str, folder: str) -> set[str]:
+    """IDs of drafts in *folder* that are to be removed, for hiding them."""
+    uids: set[str] = set()
+    for _removal_id, draft in list_draft_removals():
+        if draft["account_uid"] != account_uid or draft["folder"] != folder:
+            continue
+        uids.add(draft["uid"])
+        # The list shows the server ID once a queued draft has been uploaded.
+        server_uid = resolve_draft_uid(account_uid, draft["uid"])
+        if server_uid:
+            uids.add(server_uid)
+    return uids
 
 
 def remove_draft_removal(removal_id: str) -> None:
@@ -292,11 +306,13 @@ def list_queued_drafts_for_folder(
     drafts_folder_name: str,
 ) -> list[tuple[str, QueuedDraft]]:
     """Queued drafts for one account Drafts folder (newest first)."""
+    removed = pending_draft_removal_uids(account_uid, drafts_folder_name)
     items = [
         (queue_id, draft)
         for queue_id, draft in list_queued_drafts()
         if draft.account_uid == account_uid
         and draft.drafts_folder_name == drafts_folder_name
+        and queue_id not in removed
     ]
     items.sort(key=lambda item: item[1].queued_at, reverse=True)
     return items

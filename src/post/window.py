@@ -3017,9 +3017,18 @@ class MainWindow(Adw.ApplicationWindow):
         if notification.removed:
             removed_uid = notification.previous_uid or notification.uid
             if removed_uid:
-                self._message_list_view.remove_uids([removed_uid])
+                # Loaded rows are keyed by MessageId, a just-saved one by UID.
+                keys = (
+                    removed_uid,
+                    format_message_id(
+                        notification.account_uid,
+                        notification.folder_name,
+                        removed_uid,
+                    ),
+                )
+                self._message_list_view.remove_uids(keys)
                 self._remove_message_from_folder_cache(removed_uid)
-                if self._current_message_uid == removed_uid:
+                if self._current_message_uid in keys:
                     self._clear_reader()
             return
 

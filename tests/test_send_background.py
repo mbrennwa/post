@@ -14,7 +14,6 @@ from gi.repository import GLib
 
 from post.compose_window import (
     OutboundSendRequest,
-    SavedDraftNotification,
     _finish_outbound_send,
     run_outbound_send,
 )
@@ -163,45 +162,6 @@ class RunOutboundSendTests(unittest.TestCase):
         )
 
     @mock.patch("post.compose_window.new_outbound_queue_id", return_value="queue-1")
-    @mock.patch("post.compose_window.persist_outbound_send", return_value="queue-1")
-    @mock.patch("post.compose_window.GLib.idle_add", side_effect=_run_idle_add)
-    def test_success_deletes_draft_before_status(
-        self, _idle_add, _persist, _queue_id
-    ) -> None:
-        request = OutboundSendRequest(
-            account_uid="acct-1",
-            to=["user@example.com"],
-            cc=None,
-            bcc=None,
-            subject="Hello",
-            body="Body",
-            in_reply_to=None,
-            references=None,
-            attachments=None,
-            draft_folder="Drafts",
-            draft_uid="42",
-        )
-        on_draft_saved = mock.Mock()
-        outbox_changed = mock.Mock()
-
-        run_outbound_send(
-            mail=self.mail,
-            parent=None,
-            set_status=self.set_status,
-            on_outbox_changed=outbox_changed,
-            on_draft_saved=on_draft_saved,
-            request=request,
-        )
-
-        self.mail.delete_draft.assert_called_once_with("acct-1", "Drafts", "42")
-        on_draft_saved.assert_called_once()
-        notification = on_draft_saved.call_args.args[0]
-        self.assertIsInstance(notification, SavedDraftNotification)
-        self.assertTrue(notification.removed)
-        self.assertEqual(notification.previous_uid, "42")
-        self.assertEqual(self.status_messages, ["Message sent"])
-
-    @mock.patch("post.compose_window.new_outbound_queue_id", return_value="queue-1")
     @mock.patch("post.compose_window.show_error_toast")
     @mock.patch(
         "post.compose_window.persist_outbound_send",
@@ -326,9 +286,7 @@ class FinishOutboundSendTests(unittest.TestCase):
         _finish_outbound_send(
             parent,
             set_status,
-            None,
             outbox_changed,
-            mock.Mock(),
             request,
             SendError("Could not send"),
             None,
@@ -361,8 +319,6 @@ class FinishOutboundSendTests(unittest.TestCase):
 
         _finish_outbound_send(
             parent,
-            mock.Mock(),
-            None,
             mock.Mock(),
             mock.Mock(),
             request,
@@ -397,8 +353,6 @@ class FinishOutboundSendTests(unittest.TestCase):
         _finish_outbound_send(
             parent,
             mock.Mock(),
-            None,
-            mock.Mock(),
             mock.Mock(),
             request,
             SendError("Subject must not contain line breaks."),
@@ -430,8 +384,6 @@ class FinishOutboundSendTests(unittest.TestCase):
         _finish_outbound_send(
             None,
             set_status,
-            None,
-            mock.Mock(),
             mock.Mock(),
             request,
             None,
@@ -458,8 +410,6 @@ class FinishOutboundSendTests(unittest.TestCase):
         _finish_outbound_send(
             None,
             set_status,
-            None,
-            mock.Mock(),
             mock.Mock(),
             request,
             None,

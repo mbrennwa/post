@@ -13,6 +13,7 @@ Related: [#6](https://github.com/mbrennwa/post/issues/6), [offline body cache](o
 - **Read & search** — read uses cached bodies in that same Camel store. Search is Camel folder search in the helper. A body match needs the message stored in Camel (see [offline-body-cache.md](offline-body-cache.md)).
 - **Compose & send** — outbound mail is queued in `~/.config/post/outbox/` and sent on reconnect.
 - **Move, archive, flag** — changes apply locally in the UI; server sync is queued in `~/.config/post/operations/` and flushed on reconnect.
+- **Sending a saved draft** — **Send** moves the message from Drafts to Outbox. A draft stored on the server is hidden in Post and removed after reconnecting; other mail clients show it until then.
 - **Drafts** — queued in `~/.config/post/draft-queue/` when offline (IMAP cannot append to Drafts until reconnect); flushed to the server Drafts folder when back online.
 
 ## What is disabled offline
