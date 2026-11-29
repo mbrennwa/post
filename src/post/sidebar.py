@@ -32,6 +32,7 @@ from post.mail.folders import (
     POST_OUTBOX_FOLDER,
     account_supports_folder_crud,
     filter_sidebar_folders,
+    find_drafts_folder,
     find_inbox_folder,
     folder_names_for_count_refresh,
     format_folder_label,
@@ -387,13 +388,8 @@ class MailSidebar:
 
     def drafts_folder_name(self, account_uid: str) -> str | None:
         """Return the Drafts folder full_name for an account, if known."""
-        for folder in self._account_folders.get(account_uid, []):
-            name = str(folder.get("full_name") or "")
-            if name and is_drafts_folder_name(
-                self._account_folders.get(account_uid, []), name
-            ):
-                return name
-        return None
+        folder = find_drafts_folder(self._account_folders.get(account_uid, []))
+        return folder.get("full_name") if folder else None
 
     def folder_is_sent(self, account_uid: str, folder_name: str) -> bool:
         return is_sent_folder_name(
