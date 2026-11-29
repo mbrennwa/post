@@ -372,11 +372,12 @@ def find_archive_folder(
 
 
 # ``Camel.Store.initial_setup_sync`` keys for the roles Post takes from it. Each
-# value is the folder the server marks, or Camel's own name guess. Sent is left
-# out on purpose: its guess would override the ranking in ``find_sent_folder``.
+# value is the folder the server marks, or Camel's own name guess. Camel gives no
+# Sent answer on Gmail, where the name ranking in ``find_sent_folder`` applies.
 _SETUP_KEY_ROLES = {
     "Backend:Imapx Backend:real-trash-path:s": _TYPE_TRASH,
     "Backend:Imapx Backend:real-junk-path:s": _TYPE_JUNK,
+    "Submission:Mail Submission:sent-folder:f": _TYPE_SENT,
     "Submission:Mail Composition:drafts-folder:f": _TYPE_DRAFTS,
     "Account:Mail Account:archive-folder:f": _TYPE_ARCHIVE,
 }
