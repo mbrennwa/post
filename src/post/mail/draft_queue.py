@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -19,6 +20,11 @@ from .helpers import format_message_datetime, paginate_messages
 from .queue_attachments import load_attachment_sidecars, write_attachment_sidecars
 
 _DRAFT_QUEUE_DIRNAME = "draft-queue"
+_QUEUE_ID_RE = re.compile(r"\d+-[0-9a-f]{32}")
+_UPLOADED_SUFFIX = ".uploaded"
+_REMOVAL_SUFFIX = ".removal"
+# How long an open compose window may still refer to an uploaded queue ID.
+_UPLOADED_RECORD_SECONDS = 30 * 24 * 3600
 
 
 @dataclass
@@ -36,6 +42,9 @@ class QueuedDraft:
     existing_uid: str | None = None
     queued_at: float = 0.0
     attachments: list[dict[str, str]] | None = None
+    # A draft in another account (account_uid, folder, uid) that this one
+    # replaces. It is removed once this one is on the server.
+    replaces: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -78,7 +87,17 @@ class QueuedDraft:
             ),
             queued_at=float(data.get("queued_at") or 0.0),
             attachments=attachments,
+            replaces=_draft_reference(data.get("replaces")),
         )
+
+
+def _draft_reference(data: Any) -> dict[str, str] | None:
+    if not isinstance(data, dict):
+        return None
+    try:
+        return {key: str(data[key]) for key in ("account_uid", "folder", "uid")}
+    except KeyError:
+        return None
 
 
 def draft_queue_dir() -> str:
@@ -137,7 +156,13 @@ def enqueue_draft(
         draft.attachments = _write_attachment_sidecars(queue_id, attachment_payloads)
     payload = draft.to_dict()
     payload["queued_at"] = draft.queued_at or time.time()
-    path = os.path.join(directory, f"{queue_id}.json")
+    _write_json(os.path.join(directory, f"{queue_id}.json"), payload)
+    return queue_id
+
+
+def _write_json(path: str, payload: dict[str, Any]) -> None:
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".post-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -147,7 +172,81 @@ def enqueue_draft(
     finally:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
-    return queue_id
+
+
+def _read_reference(path: str) -> dict[str, str] | None:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return _draft_reference(json.load(handle))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def record_uploaded_draft(
+    queue_id: str, account_uid: str, folder: str, uid: str
+) -> None:
+    """Remember which server draft replaced a queue ID (empty uid: unknown)."""
+    directory = draft_queue_dir()
+    _write_json(
+        os.path.join(directory, f"{queue_id}{_UPLOADED_SUFFIX}"),
+        {"account_uid": account_uid, "folder": folder, "uid": uid},
+    )
+    expired = time.time() - _UPLOADED_RECORD_SECONDS
+    for name in os.listdir(directory):
+        path = os.path.join(directory, name)
+        try:
+            if name.endswith(_UPLOADED_SUFFIX) and os.path.getmtime(path) < expired:
+                os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+def resolve_draft_uid(account_uid: str, uid: str) -> str | None:
+    """Return the server ID behind *uid*, or None when there is none to use.
+
+    A compose window may still hold the queue ID of a draft that has since been
+    uploaded. Any other ID is returned unchanged.
+    """
+    if not _QUEUE_ID_RE.fullmatch(uid):
+        return uid
+    record = _read_reference(
+        os.path.join(draft_queue_dir(), f"{uid}{_UPLOADED_SUFFIX}")
+    )
+    if record is None:
+        return uid
+    if record["account_uid"] != account_uid:
+        return None
+    return record["uid"] or None
+
+
+def add_draft_removal(account_uid: str, folder: str, uid: str) -> None:
+    """Remember a replaced draft that still has to be removed."""
+    _write_json(
+        os.path.join(draft_queue_dir(), f"{new_draft_queue_id()}{_REMOVAL_SUFFIX}"),
+        {"account_uid": account_uid, "folder": folder, "uid": uid},
+    )
+
+
+def list_draft_removals() -> list[tuple[str, dict[str, str]]]:
+    directory = draft_queue_dir()
+    if not os.path.isdir(directory):
+        return []
+    removals: list[tuple[str, dict[str, str]]] = []
+    for name in sorted(os.listdir(directory)):
+        if not name.endswith(_REMOVAL_SUFFIX):
+            continue
+        reference = _read_reference(os.path.join(directory, name))
+        if reference is not None:
+            removals.append((name.removesuffix(_REMOVAL_SUFFIX), reference))
+    return removals
+
+
+def remove_draft_removal(removal_id: str) -> None:
+    path = os.path.join(draft_queue_dir(), f"{removal_id}{_REMOVAL_SUFFIX}")
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
 
 
 def list_queued_drafts() -> list[tuple[str, QueuedDraft]]:

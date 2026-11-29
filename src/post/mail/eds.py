@@ -117,13 +117,18 @@ from .send_errors import (
 )
 from .draft_queue import (
     QueuedDraft,
+    add_draft_removal,
     count_queued_drafts,
     enqueue_draft,
     is_queued_draft_id,
+    list_draft_removals,
     list_queued_drafts,
     load_queued_draft,
     load_queued_draft_attachments,
+    record_uploaded_draft,
+    remove_draft_removal,
     remove_queued_draft,
+    resolve_draft_uid,
 )
 from .operation_queue import (
     OperationType,
@@ -4540,10 +4545,13 @@ class MailService:
     def flush_draft_queue(self) -> int:
         """Append queued drafts to Drafts folders after reconnect."""
         if camel_helpers_enabled():
-            return self._flush_draft_queue_via_helpers()
-        if is_mail_io_thread():
-            return self._flush_draft_queue_unlocked()
-        return get_mail_io_thread().run_sync(self._flush_draft_queue_unlocked)
+            flushed = self._flush_draft_queue_via_helpers()
+        elif is_mail_io_thread():
+            flushed = self._flush_draft_queue_unlocked()
+        else:
+            flushed = get_mail_io_thread().run_sync(self._flush_draft_queue_unlocked)
+        self.process_draft_removals()
+        return flushed
 
     def flush_account_draft_queue(self, account_uid: str) -> int:
         """Upload one account's queued drafts from inside its Camel helper."""
@@ -5412,7 +5420,7 @@ class MailService:
                     continue
                 try:
                     attachments = load_queued_draft_attachments(queue_id, queued)
-                    self._save_draft_unlocked(
+                    folder_name, uploaded_uid = self._save_draft_unlocked(
                         queued.account_uid,
                         to=queued.to,
                         cc=queued.cc,
@@ -5425,6 +5433,7 @@ class MailService:
                         existing_uid=queued.existing_uid,
                         drafts_folder_name=queued.drafts_folder_name,
                         attachments=attachments,
+                        replaces=queued.replaces,
                     )
                 except Exception:
                     log.exception(
@@ -5434,7 +5443,16 @@ class MailService:
                     )
                     continue
                 else:
-                    remove_queued_draft(queue_id)
+                    if is_queued_draft_id(queue_id):
+                        record_uploaded_draft(
+                            queue_id, queued.account_uid, folder_name, uploaded_uid
+                        )
+                        remove_queued_draft(queue_id)
+                    elif uploaded_uid:
+                        # Sent or discarded while it was uploading.
+                        self._delete_replaced_draft_unlocked(
+                            queued.account_uid, folder_name, uploaded_uid
+                        )
                     flushed += 1
         finally:
             self._flushing_draft_queue = False
@@ -5641,6 +5659,9 @@ class MailService:
         self, account_uid: str, folder_name: str, message_uid: str
     ) -> None:
         folder = self._require_folder_unlocked(account_uid, folder_name)
+        if folder_get_message_info(folder, message_uid) is None:
+            # Setting flags on a message the summary lacks would do nothing.
+            folder.refresh_info_sync(None)
         deleted = Camel.MessageFlags.DELETED
         folder.set_message_flags(camel_uid_to_api(message_uid), deleted, deleted)
         folder.expunge_sync(None)
@@ -5721,11 +5742,14 @@ class MailService:
         existing_uid: str | None,
         attachments: Sequence[ComposeAttachment] | None,
         queue_id: str | None = None,
+        replaces: dict[str, str] | None = None,
     ) -> tuple[str, str]:
         replace_uid: str | None = None
         if existing_uid and is_queued_draft_id(existing_uid):
             # A queued edit may already be due to replace a server draft.
-            replace_uid = load_queued_draft(existing_uid).existing_uid
+            previous = load_queued_draft(existing_uid)
+            replace_uid = previous.existing_uid
+            replaces = replaces or previous.replaces
             remove_queued_draft(existing_uid)
             queue_id = existing_uid
         elif existing_uid:
@@ -5744,6 +5768,7 @@ class MailService:
                 in_reply_to=in_reply_to,
                 references=references,
                 existing_uid=replace_uid,
+                replaces=replaces,
             ),
             attachment_payloads=attachments,
             queue_id=queue_id,
@@ -5766,8 +5791,13 @@ class MailService:
         drafts_folder_name: str | None = None,
         attachments: Sequence[ComposeAttachment] | None = None,
         cancellable: Gio.Cancellable | None = None,
+        replaces: dict[str, str] | None = None,
     ) -> tuple[str, str]:
-        """Save or update a draft. Returns (drafts_folder_name, message_uid)."""
+        """Save or update a draft. Returns (drafts_folder_name, message_uid).
+
+        ``existing_uid`` is a draft of the same account. ``replaces`` names a
+        draft of another account to remove once this one is on the server.
+        """
         attachments = self._coerce_compose_attachments(attachments)
         if camel_helpers_enabled():
             attachment_payload = None
@@ -5796,13 +5826,16 @@ class MailService:
                     "existing_uid": existing_uid,
                     "drafts_folder_name": drafts_folder_name,
                     "attachments": attachment_payload,
+                    "replaces": replaces,
                 },
                 timeout=max(120.0, _DRAFT_TIMEOUT_SECONDS + 30.0),
             )
-            if isinstance(result, (list, tuple)) and len(result) == 2:
-                return str(result[0]), str(result[1])
-            raise RuntimeError("Helper save_draft returned an invalid result")
-        return run_on_mail_thread(
+            if not (isinstance(result, (list, tuple)) and len(result) == 2):
+                raise RuntimeError("Helper save_draft returned an invalid result")
+            if replaces or existing_uid:
+                self.process_draft_removals()
+            return str(result[0]), str(result[1])
+        saved = run_on_mail_thread(
             self._save_draft_unlocked,
             account_uid,
             to=to,
@@ -5817,7 +5850,11 @@ class MailService:
             drafts_folder_name=drafts_folder_name,
             attachments=attachments,
             cancellable=cancellable,
+            replaces=replaces,
         )
+        if replaces or existing_uid:
+            self.process_draft_removals()
+        return saved
 
     @staticmethod
     def _coerce_compose_attachments(
@@ -5865,8 +5902,14 @@ class MailService:
         drafts_folder_name: str | None,
         attachments: Sequence[ComposeAttachment] | None = None,
         cancellable: Gio.Cancellable | None = None,
+        replaces: dict[str, str] | None = None,
     ) -> tuple[str, str]:
         attachments = self._coerce_compose_attachments(attachments)
+        if existing_uid:
+            if is_queued_draft_id(existing_uid):
+                replaces = replaces or load_queued_draft(existing_uid).replaces
+            else:
+                existing_uid = resolve_draft_uid(account_uid, existing_uid)
         account = self.get_account(account_uid)
         from_address = account.from_address or account.email
         if not from_address:
@@ -5916,6 +5959,7 @@ class MailService:
                 references=references,
                 existing_uid=existing_uid,
                 attachments=attachments,
+                replaces=replaces,
             )
 
         try:
@@ -5943,6 +5987,7 @@ class MailService:
                     references=references,
                     existing_uid=existing_uid,
                     attachments=attachments,
+                    replaces=replaces,
                 )
 
             # The old copy goes only after the new one is on the server.
@@ -5994,6 +6039,7 @@ class MailService:
                         references=references,
                         existing_uid=existing_uid,
                         attachments=attachments,
+                        replaces=replaces,
                     )
                 raise
 
@@ -6013,8 +6059,11 @@ class MailService:
                     references=references,
                     existing_uid=existing_uid,
                     attachments=attachments,
+                    replaces=replaces,
                 )
 
+            if replaces:
+                add_draft_removal(**replaces)
             if appended_uid == replaced_uid:
                 appended_uid = None
             if queued_id:
@@ -6054,9 +6103,17 @@ class MailService:
     def delete_draft(
         self, account_uid: str, folder_name: str, message_uid: str
     ) -> None:
+        was_queued = is_queued_draft_id(message_uid)
+        self._delete_draft(account_uid, folder_name, message_uid)
+        if was_queued:
+            self.process_draft_removals()
+
+    def _delete_draft(
+        self, account_uid: str, folder_name: str, message_uid: str
+    ) -> None:
         if camel_helpers_enabled():
             if is_queued_draft_id(message_uid):
-                remove_queued_draft(message_uid)
+                self._discard_queued_draft(message_uid)
                 return
             self._camel_helper_call(
                 "delete_draft",
@@ -6073,14 +6130,60 @@ class MailService:
             message_uid,
         )
 
+    @staticmethod
+    def _discard_queued_draft(queue_id: str) -> None:
+        """Drop a queued draft and note the server copies it was to replace."""
+        queued = load_queued_draft(queue_id)
+        if queued.existing_uid:
+            add_draft_removal(
+                queued.account_uid, queued.drafts_folder_name, queued.existing_uid
+            )
+        if queued.replaces:
+            add_draft_removal(**queued.replaces)
+        remove_queued_draft(queue_id)
+
     def _delete_draft_unlocked(
         self, account_uid: str, folder_name: str, message_uid: str
     ) -> None:
         if is_queued_draft_id(message_uid):
-            remove_queued_draft(message_uid)
+            self._discard_queued_draft(message_uid)
+            return
+        server_uid = resolve_draft_uid(account_uid, message_uid)
+        if server_uid is None:
             return
         with self._lock:
-            self._delete_message_unlocked(account_uid, folder_name, message_uid)
+            self._delete_message_unlocked(account_uid, folder_name, server_uid)
+
+    def process_draft_removals(self) -> None:
+        """Remove replaced drafts; one that fails is retried on the next flush."""
+        if self._helper_bound_account_uid is not None:
+            return  # The window process owns this: it spans accounts.
+        attempted: set[str] = set()
+        while True:
+            pending = [
+                item for item in list_draft_removals() if item[0] not in attempted
+            ]
+            if not pending:
+                return
+            for removal_id, draft in pending:
+                attempted.add(removal_id)
+                if not is_queued_draft_id(
+                    draft["uid"]
+                ) and not self.account_may_contact_server(draft["account_uid"]):
+                    continue
+                try:
+                    self._delete_draft(
+                        draft["account_uid"], draft["folder"], draft["uid"]
+                    )
+                except Exception:
+                    log.warning(
+                        "Could not remove the replaced draft %s in %r",
+                        draft["uid"],
+                        draft["folder"],
+                        exc_info=True,
+                    )
+                    continue
+                remove_draft_removal(removal_id)
 
     def get_correspondents(self, account_uid: str) -> list[Correspondent]:
         return run_on_mail_thread(self._get_correspondents_unlocked, account_uid)

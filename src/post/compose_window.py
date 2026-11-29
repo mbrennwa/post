@@ -9,7 +9,7 @@ import logging
 import os
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
 import gi
@@ -161,6 +161,15 @@ def _install_compose_drop_style() -> None:
 
 
 @dataclass(frozen=True)
+class OwnedDraft:
+    """The saved draft a compose window replaces on save and removes on send."""
+
+    account_uid: str
+    folder: str
+    uid: str
+
+
+@dataclass(frozen=True)
 class SavedDraftNotification:
     account_uid: str
     folder_name: str
@@ -192,6 +201,8 @@ class OutboundSendRequest:
     attachments: list[ComposeAttachment] | None = None
     draft_folder: str | None = None
     draft_uid: str | None = None
+    # The account holding the draft; From may have been changed since.
+    draft_account_uid: str | None = None
     queue_id: str | None = None
     send_immediately: bool = False
 
@@ -436,7 +447,7 @@ def _finish_outbound_send(
         def delete_worker() -> None:
             try:
                 mail.delete_draft(
-                    request.account_uid,
+                    request.draft_account_uid or request.account_uid,
                     request.draft_folder,
                     request.draft_uid,
                 )
@@ -475,7 +486,7 @@ def _complete_outbound_send_success(
     if on_draft_saved is not None and request.draft_folder and request.draft_uid:
         on_draft_saved(
             SavedDraftNotification(
-                account_uid=request.account_uid,
+                account_uid=request.draft_account_uid or request.account_uid,
                 folder_name=request.draft_folder,
                 uid=request.draft_uid,
                 previous_uid=request.draft_uid,
@@ -522,6 +533,9 @@ class _AddressCompletionUi:
 
 
 class ComposeWindow(Adw.Window):
+    _owned_draft: OwnedDraft | None = None
+    _saving_account_uid: str | None = None
+
     def __init__(
         self,
         *,
@@ -561,6 +575,12 @@ class ComposeWindow(Adw.Window):
         self._draft_folder_name = draft_folder_name
         self._draft_message_uid = draft_message_uid
         self._draft_message = draft_message
+        # Only a reopened draft starts out owned: in send-again the same
+        # arguments name the sent message, which must never be replaced.
+        if mode == "draft" and draft_folder_name and draft_message_uid:
+            self._owned_draft = OwnedDraft(
+                account.uid, draft_folder_name, draft_message_uid
+            )
         self._source_folder_name = source_folder_name
         self._source_message_uid = source_message_uid
         self._outbox_queue_id = outbox_queue_id
@@ -1412,6 +1432,9 @@ class ComposeWindow(Adw.Window):
             self._previous_from_account_uid = self._selected_account().uid
         else:
             self._mark_user_edited()
+        owned = self._owned_draft
+        if owned is not None and owned.account_uid != self._selected_account().uid:
+            self._mark_user_edited()  # saving moves the draft
         self._load_correspondents()
         self._update_send_enabled()
 
@@ -2301,8 +2324,13 @@ class ComposeWindow(Adw.Window):
         )
 
         account_uid = account.uid
-        existing_uid = self._draft_message_uid if self._mode == "draft" else None
-        drafts_folder_name = self._draft_folder_name if self._mode == "draft" else None
+        # An ID is only ever used with the account it came from.
+        owned = self._owned_draft
+        same_account = owned is not None and owned.account_uid == account_uid
+        existing_uid = owned.uid if same_account else None
+        drafts_folder_name = owned.folder if same_account else None
+        replaces = asdict(owned) if owned is not None and not same_account else None
+        self._saving_account_uid = account_uid
         attachments = list(self._attachments)
 
         if self._on_draft_save_started is not None:
@@ -2325,6 +2353,7 @@ class ComposeWindow(Adw.Window):
             existing_uid=existing_uid,
             drafts_folder_name=drafts_folder_name,
             attachments=attachments,
+            replaces=replaces,
         )
 
     def _on_draft_save_watchdog(self, generation: int) -> bool:
@@ -2355,6 +2384,7 @@ class ComposeWindow(Adw.Window):
         existing_uid: str | None,
         drafts_folder_name: str | None,
         attachments: list[ComposeAttachment],
+        replaces: dict[str, str] | None,
     ) -> None:
         error: Exception | None = None
         result: tuple[str, str] | None = None
@@ -2373,6 +2403,7 @@ class ComposeWindow(Adw.Window):
                 drafts_folder_name=drafts_folder_name,
                 attachments=attachments or None,
                 cancellable=cancellable,
+                replaces=replaces,
             )
         except Exception as exc:
             log.warning("Save draft failed: %s", exc)
@@ -2401,13 +2432,18 @@ class ComposeWindow(Adw.Window):
             return False
 
         assert result is not None
-        previous_uid = self._draft_message_uid
-        self._draft_folder_name, self._draft_message_uid = result
+        previous = self._owned_draft
+        account_uid = self._saving_account_uid or self._selected_account().uid
+        folder_name, message_uid = result
+        self._owned_draft = OwnedDraft(account_uid, folder_name, message_uid)
+        moved = previous is not None and previous.account_uid != account_uid
+        previous_uid = None if previous is None or moved else previous.uid
         self._user_edited = False
         self._draft_body_plain_snapshot = self._pending_draft_body
         self._draft_body_html = self._pending_draft_body_html
         self._update_save_draft_enabled()
-        if is_queued_draft_id(self._draft_message_uid):
+        queued = is_queued_draft_id(message_uid)
+        if queued:
             queued_status = "Draft saved — will sync to Drafts when online"
             self._set_status(queued_status)
             show_toast(self, queued_status)
@@ -2415,12 +2451,30 @@ class ComposeWindow(Adw.Window):
             self._set_status("Draft saved")
             show_toast(self, "Draft saved")
         if self._on_draft_saved is not None:
-            account = self._selected_account()
+            account = next(
+                (a for a in self._from_accounts if a.uid == account_uid),
+                self._selected_account(),
+            )
+            if moved and not queued:
+                self._on_draft_saved(
+                    SavedDraftNotification(
+                        account_uid=previous.account_uid,
+                        folder_name=previous.folder,
+                        uid=previous.uid,
+                        previous_uid=previous.uid,
+                        subject="",
+                        to="",
+                        from_label="",
+                        has_attachments=False,
+                        sort_date=0.0,
+                        removed=True,
+                    )
+                )
             self._on_draft_saved(
                 SavedDraftNotification(
                     account_uid=account.uid,
-                    folder_name=self._draft_folder_name,
-                    uid=self._draft_message_uid,
+                    folder_name=folder_name,
+                    uid=message_uid,
                     previous_uid=previous_uid,
                     subject=self._subject_entry.get_text().strip() or "(no subject)",
                     to=self._to_entry.get_text().strip(),
@@ -2603,6 +2657,7 @@ class ComposeWindow(Adw.Window):
         references: str | None,
     ) -> None:
         parent = self._parent_window
+        owned = self._owned_draft
         request = OutboundSendRequest(
             account_uid=account.uid,
             to=to_addrs,
@@ -2614,8 +2669,9 @@ class ComposeWindow(Adw.Window):
             in_reply_to=in_reply_to,
             references=references,
             attachments=list(self._attachments) or None,
-            draft_folder=self._draft_folder_name if self._mode == "draft" else None,
-            draft_uid=self._draft_message_uid if self._mode == "draft" else None,
+            draft_folder=owned.folder if owned else None,
+            draft_uid=owned.uid if owned else None,
+            draft_account_uid=owned.account_uid if owned else None,
             queue_id=self._outbox_queue_id,
         )
 
