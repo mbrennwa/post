@@ -265,19 +265,21 @@ def _folders_from_payload(
 def load_snapshot(account_uid: str) -> Snapshot | None:
     """Return the cache contents together with the stamp they were read at.
 
-    None when the file is missing, unreadable, of another version, or holds no
-    correspondents.
+    None when the file is missing, unreadable, of another version, or holds
+    neither correspondents nor per-folder contributions. A file whose folders
+    were all cleared is a valid, empty snapshot.
     """
     read = _read_payload(account_uid)
     if read is None:
         return None
     payload, file_stamp = read
     correspondents = _correspondents_from_payload(payload.get("correspondents"))
-    if not correspondents:
+    folders = _folders_from_payload(payload)
+    if not correspondents and folders is None:
         return None
     return Snapshot(
         correspondents=correspondents,
-        folders=_folders_from_payload(payload),
+        folders=folders,
         stamp=file_stamp,
     )
 
@@ -328,7 +330,9 @@ def update_folder(
             ) or {}
         folders[folder_name] = list(items)
         merged = aggregate(folders.values())
-        if merged:
+        # An empty result still replaces an existing file, or the old counts
+        # would survive. It never creates one.
+        if merged or stamp(account_uid) is not None:
             _write_unlocked(account_uid, merged, folders)
         return merged, folders, stamp(account_uid)
 

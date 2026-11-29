@@ -455,6 +455,9 @@ class _FolderMessageIndex:
     messages: list[dict]
     unread: int
     total: int
+    # True only when the folder is known to hold no messages. An empty list on
+    # its own may be a failed open or a summary that has not loaded yet.
+    confirmed_empty: bool = False
 
 
 def _heavy_progress_from_helper(raw: Any) -> "HeavyFolderIndexProgress":
@@ -6071,7 +6074,10 @@ class MailService:
         with self._lock:
             self._folder_indexes[(account_uid, folder_name)] = index
         self._merge_correspondents_from_folder(
-            account_uid, folder_name, index.messages
+            account_uid,
+            folder_name,
+            index.messages,
+            confirmed_empty=index.confirmed_empty,
         )
         return index
 
@@ -6084,8 +6090,6 @@ class MailService:
         file_stamp: correspondent_cache.Stamp | None,
     ) -> None:
         """Keep an index in memory, tagged with the file stamp it matches."""
-        if not correspondents:
-            return
         with self._lock:
             self._correspondent_indexes[account_uid] = correspondents
             self._correspondent_stamps[account_uid] = file_stamp
@@ -6106,14 +6110,20 @@ class MailService:
         account_uid: str,
         folder_name: str,
         messages: list[dict],
+        *,
+        confirmed_empty: bool = False,
     ) -> None:
         """Replace one folder's correspondent contribution and re-aggregate.
 
         ``messages`` must be the folder's full message list: counts are
         recomputed from it and replace the previous contribution, so repeated
-        stores of the same folder never inflate counts (#544).
+        stores of the same folder never inflate counts (#544). An empty list
+        clears the contribution only with ``confirmed_empty``; otherwise the
+        previous contribution is kept.
         """
-        if not folder_feeds_correspondents(folder_name) or not messages:
+        if not folder_feeds_correspondents(folder_name):
+            return
+        if not messages and not confirmed_empty:
             return
         items = collect_correspondents(
             messages,
@@ -6485,6 +6495,10 @@ class MailService:
             result = self._camel_helper_call(
                 "empty_folder", account_uid, [account_uid, folder_name]
             )
+            # The helper owns the correspondent update; drop this process's
+            # copy so it cannot be stored again.
+            with self._lock:
+                self._folder_indexes.pop((account_uid, folder_name), None)
             return result if isinstance(result, dict) else {}
         with self._lock:
             return self._empty_folder_unlocked(account_uid, folder_name)
@@ -6680,6 +6694,16 @@ class MailService:
         self._invalidate_folder_index(account_uid, folder_name)
         unread = folder_get_unread_count(folder)
         total = folder.get_message_count()
+        if total == 0 and not folder_get_uids(folder):
+            # Heavy folders survive invalidation, so replace the index here or
+            # a later refresh would count the deleted messages again (#544).
+            self._store_folder_index(
+                account_uid,
+                folder_name,
+                _FolderMessageIndex(
+                    messages=[], unread=0, total=0, confirmed_empty=True
+                ),
+            )
         self._update_cached_folder_counts(account_uid, folder_name, unread, total)
         return {
             "removed_count": len(uids),
@@ -9878,7 +9902,12 @@ class MailService:
                         sort_dates=sort_dates_for_uids(folder, added),
                     )
             if not uids:
-                return _FolderMessageIndex(messages=[], unread=unread, total=total)
+                return _FolderMessageIndex(
+                    messages=[],
+                    unread=unread,
+                    total=total,
+                    confirmed_empty=refresh_ok and total == 0,
+                )
 
             messages: list[dict] = []
             backend = self._backend_for_account(account_uid)
