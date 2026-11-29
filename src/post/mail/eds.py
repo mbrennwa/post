@@ -121,6 +121,7 @@ from .draft_queue import (
     enqueue_draft,
     is_queued_draft_id,
     list_queued_drafts,
+    load_queued_draft,
     load_queued_draft_attachments,
     remove_queued_draft,
 )
@@ -4538,9 +4539,54 @@ class MailService:
 
     def flush_draft_queue(self) -> int:
         """Append queued drafts to Drafts folders after reconnect."""
+        if camel_helpers_enabled():
+            return self._flush_draft_queue_via_helpers()
         if is_mail_io_thread():
             return self._flush_draft_queue_unlocked()
         return get_mail_io_thread().run_sync(self._flush_draft_queue_unlocked)
+
+    def flush_account_draft_queue(self, account_uid: str) -> int:
+        """Upload one account's queued drafts from inside its Camel helper."""
+        if is_mail_io_thread():
+            return self._flush_draft_queue_unlocked(account_uid)
+        return get_mail_io_thread().run_sync(
+            self._flush_draft_queue_unlocked, account_uid
+        )
+
+    def _flush_draft_queue_via_helpers(self) -> int:
+        folders: dict[str, list[str]] = {}
+        for _queue_id, queued in list_queued_drafts():
+            folders.setdefault(queued.account_uid, []).append(
+                queued.drafts_folder_name
+            )
+        flushed = 0
+        for account_uid in sorted(folders):
+            if not self.account_may_contact_server(account_uid):
+                continue
+            timeout = max(
+                120.0, (_DRAFT_TIMEOUT_SECONDS + 30.0) * len(folders[account_uid])
+            )
+            try:
+                flushed += int(
+                    self._camel_helper_call(
+                        "flush_account_draft_queue",
+                        account_uid,
+                        [account_uid],
+                        timeout=timeout,
+                    )
+                    or 0
+                )
+            except CamelHelperError:
+                log.warning(
+                    "Failed to upload queued drafts for account %s",
+                    account_uid,
+                    exc_info=True,
+                )
+            # The helper owns the upload; drop this process's copy of the list.
+            with self._lock:
+                for folder_name in set(folders[account_uid]):
+                    self._folder_indexes.pop((account_uid, folder_name), None)
+        return flushed
 
     def send_message(
         self,
@@ -5357,11 +5403,13 @@ class MailService:
             self._flushing_queue_ids.discard(queue_id)
             release_flush_lease(queue_id)
 
-    def _flush_draft_queue_unlocked(self) -> int:
+    def _flush_draft_queue_unlocked(self, account_uid: str | None = None) -> int:
         flushed = 0
         self._flushing_draft_queue = True
         try:
             for queue_id, queued in list_queued_drafts():
+                if account_uid is not None and queued.account_uid != account_uid:
+                    continue
                 try:
                     attachments = load_queued_draft_attachments(queue_id, queued)
                     self._save_draft_unlocked(
@@ -5384,7 +5432,7 @@ class MailService:
                         queue_id,
                         queued.account_uid,
                     )
-                    break
+                    continue
                 else:
                     remove_queued_draft(queue_id)
                     flushed += 1
@@ -5602,6 +5650,20 @@ class MailService:
             log.debug("Failed to refresh folder after delete", exc_info=True)
         self._invalidate_folder_index(account_uid, folder_name)
 
+    def _delete_replaced_draft_unlocked(
+        self, account_uid: str, folder_name: str, message_uid: str
+    ) -> None:
+        """Remove the copy a newly uploaded draft replaces; keep both on failure."""
+        try:
+            self._delete_message_unlocked(account_uid, folder_name, message_uid)
+        except Exception:
+            log.warning(
+                "Could not delete the replaced draft %s in %r",
+                message_uid,
+                folder_name,
+                exc_info=True,
+            )
+
     def _append_draft_unlocked(
         self,
         account_uid: str,
@@ -5662,6 +5724,8 @@ class MailService:
     ) -> tuple[str, str]:
         replace_uid: str | None = None
         if existing_uid and is_queued_draft_id(existing_uid):
+            # A queued edit may already be due to replace a server draft.
+            replace_uid = load_queued_draft(existing_uid).existing_uid
             remove_queued_draft(existing_uid)
             queue_id = existing_uid
         elif existing_uid:
@@ -5881,13 +5945,12 @@ class MailService:
                     attachments=attachments,
                 )
 
-            if existing_uid:
-                if is_queued_draft_id(existing_uid):
-                    remove_queued_draft(existing_uid)
-                else:
-                    self._delete_message_unlocked(
-                        account_uid, folder_name, existing_uid
-                    )
+            # The old copy goes only after the new one is on the server.
+            queued_id: str | None = None
+            replaced_uid = existing_uid
+            if existing_uid and is_queued_draft_id(existing_uid):
+                queued_id = existing_uid
+                replaced_uid = load_queued_draft(existing_uid).existing_uid
 
             try:
                 appended_uid = self._append_draft_unlocked(
@@ -5929,7 +5992,7 @@ class MailService:
                         body_html=body_html,
                         in_reply_to=in_reply_to,
                         references=references,
-                        existing_uid=None,
+                        existing_uid=existing_uid,
                         attachments=attachments,
                     )
                 raise
@@ -5948,11 +6011,23 @@ class MailService:
                     body_html=body_html,
                     in_reply_to=in_reply_to,
                     references=references,
-                    existing_uid=None,
+                    existing_uid=existing_uid,
                     attachments=attachments,
                 )
 
+            if appended_uid == replaced_uid:
+                appended_uid = None
+            if queued_id:
+                remove_queued_draft(queued_id)
+            if replaced_uid:
+                self._delete_replaced_draft_unlocked(
+                    account_uid, folder_name, replaced_uid
+                )
+
             if not appended_uid:
+                # The upload worked, so a queued draft must not be sent again.
+                if self._flushing_draft_queue:
+                    return folder_name, ""
                 raise RuntimeError("Draft was saved but its UID could not be determined")
             return folder_name, appended_uid
         except GLib.Error as exc:
@@ -5979,6 +6054,18 @@ class MailService:
     def delete_draft(
         self, account_uid: str, folder_name: str, message_uid: str
     ) -> None:
+        if camel_helpers_enabled():
+            if is_queued_draft_id(message_uid):
+                remove_queued_draft(message_uid)
+                return
+            self._camel_helper_call(
+                "delete_draft",
+                account_uid,
+                [account_uid, folder_name, message_uid],
+            )
+            with self._lock:
+                self._folder_indexes.pop((account_uid, folder_name), None)
+            return
         run_on_mail_thread(
             self._delete_draft_unlocked,
             account_uid,
