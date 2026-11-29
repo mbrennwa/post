@@ -266,6 +266,12 @@ from .search_debug import search_trace, search_trace_timer
 
 log = logging.getLogger(__name__)
 
+# Delivery errors rebuilt from the account helper's reply (#580).
+_HELPER_DELIVERY_ERRORS: dict[str, type[Exception]] = {
+    cls.__name__: cls
+    for cls in (SendError, SendQueued, SentCopyNotFiled, ValueError, FileNotFoundError)
+}
+
 # EDS also lists RSS feeds, search folders, etc. as "Mail Account" sources.
 _SKIP_BACKENDS = frozenset({"rss", "vfolder"})
 DEFAULT_MESSAGE_PAGE_SIZE = 50
@@ -4638,17 +4644,20 @@ class MailService:
                     timeout=_SEND_AND_FILE_TIMEOUT_SECONDS,
                 )
             except CamelHelperError as exc:
-                self._reraise_sent_copy_helper_error(exc)
+                self._reraise_helper_delivery_error(exc)
             return
         if is_mail_io_thread():
             self._deliver_outbound_queue_item_impl(queue_id)
             return
         get_mail_io_thread().run_sync(self._deliver_outbound_queue_item_impl, queue_id)
 
-    def _reraise_sent_copy_helper_error(self, exc: CamelHelperError) -> None:
-        if exc.error_type == "SentCopyNotFiled":
-            raise SentCopyNotFiled(SENT_COPY_NOT_SAVED) from exc
-        raise exc
+    def _reraise_helper_delivery_error(self, exc: CamelHelperError) -> None:
+        """Raise the error type the helper raised, so callers can act on it."""
+        error_class = _HELPER_DELIVERY_ERRORS.get(exc.error_type or "")
+        if error_class is None:
+            raise exc
+        message = str(exc).removeprefix(f"{exc.error_type}: ")
+        raise error_class(message) from exc
 
     def _deliver_outbound_queue_item_impl(self, queue_id: str) -> None:
         with self._lock:
