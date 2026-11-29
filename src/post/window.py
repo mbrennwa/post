@@ -5276,6 +5276,13 @@ class MainWindow(Adw.ApplicationWindow):
         if self._current_folder != folder_name:
             return False
 
+        warning = getattr(progress, "warning", "")
+        if isinstance(warning, str) and warning:
+            warning_key = (load_id, account_uid, folder_name, warning)
+            if getattr(self, "_heavy_index_warning_key", None) != warning_key:
+                self._heavy_index_warning_key = warning_key
+                show_toast(self, warning)
+
         remaps = getattr(progress, "uid_remaps", None) or {}
         if remaps:
             self._remap_folder_message_uids(remaps)
