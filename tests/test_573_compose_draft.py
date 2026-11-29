@@ -274,6 +274,10 @@ class ServiceTests(_QueueCase):
         self.service._flush_draft_queue_unlocked(account_uid)
         self.service.process_draft_removals()
 
+    def _remove(self, account_uid: str, uid: str) -> None:
+        add_draft_removal(account_uid, "Drafts", uid)
+        self.service.process_draft_removals()
+
     def _offline(self, offline: bool = True) -> None:
         self.service._network_available = not offline
 
@@ -354,7 +358,7 @@ class ServiceTests(_QueueCase):
         self._offline(False)
         self._flush("acct-a")
 
-        self.service.delete_draft("acct-a", "Drafts", queue_id)
+        self._remove("acct-a", queue_id)
 
         self.assertEqual(self.server["acct-a"], ["42"])
 
@@ -363,7 +367,7 @@ class ServiceTests(_QueueCase):
         queue_id = self._save("acct-a", existing_uid="42")
         self._offline(False)
 
-        self.service.delete_draft("acct-a", "Drafts", queue_id)
+        self._remove("acct-a", queue_id)
 
         self.assertEqual(self.server["acct-a"], [])
         self.assertEqual(list_queued_drafts(), [])

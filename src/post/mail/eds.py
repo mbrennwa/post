@@ -125,6 +125,7 @@ from .draft_queue import (
     list_queued_drafts,
     load_queued_draft,
     load_queued_draft_attachments,
+    pending_draft_removal_uids,
     record_uploaded_draft,
     remove_draft_removal,
     remove_queued_draft,
@@ -6103,10 +6104,8 @@ class MailService:
     def delete_draft(
         self, account_uid: str, folder_name: str, message_uid: str
     ) -> None:
-        was_queued = is_queued_draft_id(message_uid)
+        """Delete one draft. The account helper calls this by name."""
         self._delete_draft(account_uid, folder_name, message_uid)
-        if was_queued:
-            self.process_draft_removals()
 
     def _delete_draft(
         self, account_uid: str, folder_name: str, message_uid: str
@@ -6155,7 +6154,7 @@ class MailService:
             self._delete_message_unlocked(account_uid, folder_name, server_uid)
 
     def process_draft_removals(self) -> None:
-        """Remove replaced drafts; one that fails is retried on the next flush."""
+        """Remove replaced and sent drafts; failures are retried later."""
         if self._helper_bound_account_uid is not None:
             return  # The window process owns this: it spans accounts.
         attempted: set[str] = set()
@@ -6177,7 +6176,7 @@ class MailService:
                     )
                 except Exception:
                     log.warning(
-                        "Could not remove the replaced draft %s in %r",
+                        "Could not remove the draft %s in %r",
                         draft["uid"],
                         draft["folder"],
                         exc_info=True,
@@ -14069,6 +14068,7 @@ class MailService:
         pending.update(
             pending_removals_store.load_pending_uids(account_uid, folder_name)
         )
+        pending.update(pending_draft_removal_uids(account_uid, folder_name))
         return pending
 
     def _index_without_pending_removals(
