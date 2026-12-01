@@ -475,6 +475,9 @@ class MailSidebar:
             return
 
         account_uid = account_uids[index]
+        folder_names = folder_names_for_count_refresh(
+            self._account_folders.get(account_uid, [])
+        )
 
         def worker() -> None:
             if generation != self._folder_count_poll_generation:
@@ -501,7 +504,7 @@ class MailSidebar:
             try:
                 if self._mail.uses_graph_http_folder_counts(account_uid):
                     stats = self._mail.get_account_folder_stats_via_graph(
-                        account_uid
+                        account_uid, folder_names
                     )
                 else:
                     stats = self._mail.get_account_folder_stats(account_uid)

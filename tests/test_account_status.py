@@ -500,10 +500,10 @@ class GoaEnsureConnectHealthTests(unittest.TestCase):
                 service, "_probe_goa_connect_health_unlocked", return_value="failed"
             ) as probe,
             mock.patch.object(
-                service, "_get_account_folder_stats_unlocked", return_value={}
+                service, "get_account_folder_stats", return_value={}
             ),
         ):
-            service.get_account_folder_stats_via_graph("acct-1")
+            service.get_account_folder_stats_via_graph("acct-1", ["INBOX"])
         probe.assert_called_once_with("acct-1")
 
     def test_read_gate_cancelled_does_not_set_needs_sign_in(self) -> None:

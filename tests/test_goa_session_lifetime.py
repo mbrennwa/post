@@ -144,6 +144,7 @@ class StopOnlineWorkTests(unittest.TestCase):
     def test_folder_count_poll_skips_closed_gate(self) -> None:
         sidebar = mock.Mock()
         sidebar._folder_count_poll_generation = 1
+        sidebar._account_folders = {}
         sidebar._mail.account_may_contact_server.return_value = False
         sidebar._mail.has_interactive_work_pending.return_value = False
 

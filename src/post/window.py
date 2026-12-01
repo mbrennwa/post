@@ -5349,6 +5349,8 @@ class MainWindow(Adw.ApplicationWindow):
             )
             if (
                 not abandoned_incomplete
+                # The indexer holds everything the server reports (#587).
+                and not cursor.get("server_total_reached")
                 and status_total_is_trusted(folder_name, server_total)
                 and not index_caught_up(indexed, server_total, folder_name)
             ):
