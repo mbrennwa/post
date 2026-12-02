@@ -300,6 +300,10 @@ CANCEL_SCOPE_BACKGROUND = "background"
 # an error. The call that holds the lock keeps running (#494). The holder is
 # one queued operation at most (#549), so this matches a single body read.
 _INTERACTIVE_HELPER_WAIT_SECONDS = float(_MESSAGE_READ_TIMEOUT_SECONDS)
+# The folder count poll asks a helper for an OAuth token. It gives up after this
+# long on a helper busy with a download instead of holding up the next accounts
+# (#587).
+_COUNT_POLL_HELPER_WAIT_SECONDS = 3.0
 # The queue flush waits at most this long for interactive helper work before it
 # takes the lock for its next operation (#549).
 _FLUSH_YIELD_MAX_SECONDS = 30.0
@@ -2303,14 +2307,19 @@ class MailService:
         return "gmail" in label or "google mail" in label
 
     def get_oauth2_access_token_for_account(
-        self, account_uid: str
+        self, account_uid: str, *, wait_timeout: float | None = None
     ) -> str | None:
-        """Return a Graph/OAuth access token (helper or mail I/O thread)."""
+        """Return a Graph/OAuth access token (helper or mail I/O thread).
+
+        ``wait_timeout`` bounds the wait for a busy account helper and raises
+        ``CamelHelperBusy`` when it expires (#587).
+        """
         if camel_helpers_enabled():
             return self._camel_helper_call(
                 "get_oauth2_access_token_for_account",
                 account_uid,
                 [account_uid],
+                wait_timeout=wait_timeout,
             )
         return run_on_mail_thread(
             self._get_oauth2_access_token_for_account_unlocked, account_uid
@@ -2352,71 +2361,63 @@ class MailService:
         return stats
 
     def get_account_folder_stats_via_graph(
-        self, account_uid: str
+        self, account_uid: str, folder_names: list[str]
     ) -> dict[str, tuple[int, int]]:
         """STATUS-style counts via Graph HTTP (#435). Safe off the Camel helper.
 
+        ``folder_names`` comes from the caller: the UI process holds no folder
+        tree of its own (#587). Only top-level folders are matched; others are
+        left out so their rows keep the counts they have.
+
         Obtains the OAuth token with a short mail-thread call, then performs
         Soup Graph requests on the caller thread (``post-graph-http``).
+
+        A helper busy with a long download is not waited for: the poll walks
+        the accounts one after another, so waiting would hold up every account
+        behind it (#587). The rows keep their counts until the next poll.
         """
         if not self.account_may_contact_server(account_uid):
             return self._cached_account_folder_stats(account_uid)
-        token = self.get_oauth2_access_token_for_account(account_uid)
+        try:
+            token = self.get_oauth2_access_token_for_account(
+                account_uid, wait_timeout=_COUNT_POLL_HELPER_WAIT_SECONDS
+            )
+        except CamelHelperBusy:
+            log.debug("Graph count poll skipped, helper busy: %s", account_uid)
+            return {}
         if not token:
             # Dead GOA auth: badge via EnsureCredentials, then Camel fallback (#478).
-            def _fallback() -> dict[str, tuple[int, int]]:
-                self._probe_goa_connect_health_unlocked(account_uid)
-                return self._get_account_folder_stats_unlocked(account_uid)
-
-            return run_on_mail_thread(_fallback)
+            run_on_mail_thread(
+                self._probe_goa_connect_health_unlocked, account_uid
+            )
+            return self.get_account_folder_stats(account_uid)
         by_display = graph_folder_counts.fetch_mail_folder_counts_by_display_name(
             token
         )
         if not by_display:
-            return run_on_mail_thread(
-                self._get_account_folder_stats_unlocked, account_uid
-            )
-        with self._lock:
-            cached = list(self._folder_tree_cache.get(account_uid) or [])
+            return self.get_account_folder_stats(account_uid)
         stats: dict[str, tuple[int, int]] = {}
-        for folder in cached:
-            full_name = folder.get("full_name")
-            if not full_name:
+        for full_name in folder_names:
+            if "/" in full_name:
                 continue
-            leaf = str(full_name).rsplit("/", 1)[-1].strip()
-            counts = by_display.get(leaf.casefold())
+            counts = by_display.get(full_name.strip().casefold())
             if counts is None:
-                unread = int(folder.get("unread", -1))
-                total = int(folder.get("total", -1))
-                if is_heavy_folder_name(str(full_name)):
-                    stats[str(full_name)] = folder_status_cache.resolve_sidebar(
-                        account_uid, str(full_name), unread, total
-                    )
-                else:
-                    stats[str(full_name)] = (unread, total)
                 continue
             unread, total = counts
-            if is_heavy_folder_name(str(full_name)):
+            if is_heavy_folder_name(full_name):
                 folder_status_cache.observe(
                     account_uid,
-                    str(full_name),
+                    full_name,
                     unread,
                     total,
                     trusted=True,
                 )
-                stats[str(full_name)] = folder_status_cache.resolve_sidebar(
-                    account_uid, str(full_name), unread, total
+                stats[full_name] = folder_status_cache.resolve_sidebar(
+                    account_uid, full_name, unread, total
                 )
             else:
-                stats[str(full_name)] = (unread, total)
-        stats = _apply_heavy_status_high_water(account_uid, stats)
-        with self._lock:
-            tree = self._folder_tree_cache.get(account_uid)
-            if tree is not None:
-                self._folder_tree_cache[account_uid] = (
-                    _merge_heavy_folder_status_into_tree(account_uid, tree)
-                )
-        return stats
+                stats[full_name] = (unread, total)
+        return _apply_heavy_status_high_water(account_uid, stats)
 
     def get_folder_stats_via_graph(
         self, account_uid: str, folder_name: str
@@ -7160,8 +7161,6 @@ class MailService:
             return
         if (account.backend or "").lower() != "microsoft365":
             return
-        if folder_status_cache.load(account_uid, folder_name) is not None:
-            return
         try:
             store = self._get_store_unlocked(account_uid)
             session = self._ensure_session()
@@ -7197,6 +7196,12 @@ class MailService:
             )
             return
         unread, total = counts
+        # Graph matches a nested folder by its last name part, so only a
+        # top-level total is known to belong to this folder.
+        if "/" not in folder_name:
+            self._heavy_index_session(account_uid, folder_name)[
+                "graph_total"
+            ] = total
         folder_status_cache.observe(
             account_uid,
             folder_name,
@@ -10548,6 +10553,26 @@ class MailService:
                     seed_total,
                 )
 
+        # Microsoft 365: an empty summary with no trusted STATUS finished here
+        # without ever asking the server, and the Graph STATUS seed below runs
+        # only for a pending refresh (#587). The folder stays owed one refresh
+        # until a refresh completes, so a cancelled one runs again.
+        first_refresh_owed = (
+            allow_refresh
+            and not local_only
+            and is_heavy_folder_name(folder_name)
+            and (backend or "").lower() == "microsoft365"
+            and not session.get("server_refresh_completed")
+            and not folder_get_uids(folder)
+        )
+        if first_refresh_owed and not pending_server_refresh and not refresh_done:
+            pending_server_refresh = True
+            log.info(
+                "Heavy-folder first refresh_info for empty %s/%s",
+                account_uid,
+                folder_name,
+            )
+
         # Seed STATUS from Microsoft Graph totalItemCount (real ~28k), not Camel
         # summary (~1.3k). Scrub any poisoned high-water that only echoes the
         # local index. Deferred until the refresh phase so local UID indexing
@@ -11104,6 +11129,7 @@ class MailService:
                             )
                         refresh_attempts += 1
                         pages += 1
+                        session["server_refresh_completed"] = True
                         camel_unread = folder_get_unread_count(folder)
                         camel_total_raw = folder.get_message_count()
                         camel_total = (
@@ -11988,6 +12014,32 @@ class MailService:
                     len(messages), status_total, folder_name
                 )
             )
+            # Under 10,000 messages a complete folder looks like a summary echo
+            # to index_caught_up (#588). Holding as many messages as Graph and
+            # the saved STATUS report is complete (#587).
+            graph_total = session.get("graph_total")
+            if (
+                behind_status
+                and graph_total is None
+                and allow_refresh
+                and not local_only
+                and (backend or "").lower() == "microsoft365"
+                and "/" not in folder_name
+                and not session.get("graph_total_asked")
+            ):
+                # Leaving the folder drops the session, so a reopened folder has
+                # no Graph total yet. Ask once before starting a refresh that
+                # may only re-walk what is already held (#587).
+                session["graph_total_asked"] = True
+                self._seed_heavy_folder_status_from_graph_unlocked(
+                    account_uid, folder_name, local_indexed=len(messages)
+                )
+                graph_total = session.get("graph_total")
+            server_total_reached = graph_total is not None and len(
+                folder_get_uids(folder)
+            ) >= max(graph_total, status_total if status_trusted else 0)
+            if server_total_reached:
+                behind_status = False
             # Spam/Trash/Junk are often <1000 messages. Without a locked STATUS
             # total, the indexer never finishes (status flickers). After several
             # no-growth refreshes, lock STATUS from the local index (#208).
@@ -12029,7 +12081,14 @@ class MailService:
                 allow_refresh
                 and not local_only
                 and not abandoned_incomplete
-                and (behind_status or force_incomplete)
+                and (
+                    behind_status
+                    or force_incomplete
+                    or (
+                        first_refresh_owed
+                        and not session.get("server_refresh_completed")
+                    )
+                )
             ):
                 # Prefer materializing Camel UIDs already present over another
                 # refresh_info. Hoststar Archive was stuck in refresh_info×40
@@ -12186,10 +12245,17 @@ class MailService:
                 done=True,
                 cursor=_cursor_with_pipeline(
                     {
-                        "incomplete_delta_abandoned": abandoned_incomplete,
+                        **(
+                            {"incomplete_delta_abandoned": True}
+                            if abandoned_incomplete
+                            else {}
+                        ),
+                        **(
+                            {"server_total_reached": True}
+                            if server_total_reached
+                            else {}
+                        ),
                     }
-                    if abandoned_incomplete
-                    else {}
                 ),
                 uid_remaps=dict(uid_remaps),
             )
