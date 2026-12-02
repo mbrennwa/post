@@ -12,7 +12,8 @@ from unittest import mock
 
 from gi.repository import Gio, GLib
 
-from post.mail import folder_status_cache
+from post.mail import folder_index_cache, folder_status_cache
+from post.mail.camel_runtime import CamelHelperBusy
 from post.mail.eds import MailService
 
 _ACCOUNT = "acct"
@@ -49,11 +50,15 @@ class _TemporaryStatusCache(unittest.TestCase):
     def setUp(self) -> None:
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
-        patcher = mock.patch.object(
-            folder_status_cache, "_CACHE_ROOT", Path(tmpdir.name)
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for module, name in (
+            (folder_status_cache, "status"),
+            (folder_index_cache, "index"),
+        ):
+            patcher = mock.patch.object(
+                module, "_CACHE_ROOT", Path(tmpdir.name) / name
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
 
 class EmptyHeavyFolderTests(_TemporaryStatusCache):
@@ -66,6 +71,7 @@ class EmptyHeavyFolderTests(_TemporaryStatusCache):
         backend: str = "microsoft365",
         allow_refresh: bool = True,
         max_slices: int = 60,
+        graph_counts: object = "server",
     ):
         """Run slices as the window does, until done or ``max_slices``."""
         if mail is None:
@@ -74,7 +80,9 @@ class EmptyHeavyFolderTests(_TemporaryStatusCache):
         io_thread = mock.Mock()
         io_thread.has_interactive_work_pending.return_value = False
         io_thread.pump_until.return_value = True
-        counts = (0, server.server_count)
+        counts = (
+            (0, server.server_count) if graph_counts == "server" else graph_counts
+        )
         cursor = None
         with (
             mock.patch("post.mail.eds.get_mail_io_thread", return_value=io_thread),
@@ -175,6 +183,39 @@ class EmptyHeavyFolderTests(_TemporaryStatusCache):
         self.assertTrue(progress.done)
         self.assertLessEqual(server.refresh_calls, 2)
         self.assertTrue(progress.cursor.get("server_total_reached"))
+
+    def test_reopened_complete_archive_does_not_refresh_again(self) -> None:
+        server = _Server(5000)
+        mail = self._service()
+        self.assertTrue(self._run_index(server, mail=mail).done)
+        refreshes = server.refresh_calls
+        # Leaving the folder drops the session, and with it the Graph total.
+        mail.clear_heavy_folder_index_session(_ACCOUNT, "Archive")
+        progress = self._run_index(server, mail=mail)
+        self.assertTrue(progress.done)
+        self.assertEqual(server.refresh_calls, refreshes)
+        self.assertTrue(progress.cursor.get("server_total_reached"))
+
+    def test_reopened_archive_refreshes_when_graph_is_unreachable(self) -> None:
+        server = _Server(5000)
+        mail = self._service()
+        self._run_index(server, mail=mail)
+        refreshes = server.refresh_calls
+        mail.clear_heavy_folder_index_session(_ACCOUNT, "Archive")
+        progress = self._run_index(server, mail=mail, graph_counts=None)
+        self.assertTrue(progress.done)
+        self.assertGreater(server.refresh_calls, refreshes)
+
+    def test_reopened_archive_with_new_server_mail_refreshes(self) -> None:
+        server = _Server(5000)
+        mail = self._service()
+        self._run_index(server, mail=mail)
+        refreshes = server.refresh_calls
+        mail.clear_heavy_folder_index_session(_ACCOUNT, "Archive")
+        server.server_count = 5040
+        progress = self._run_index(server, mail=mail)
+        self.assertGreater(server.refresh_calls, refreshes)
+        self.assertEqual(len(progress.messages), 5040)
 
 
 class WindowServerTotalTests(unittest.TestCase):
@@ -287,6 +328,27 @@ class GraphFolderCountPollTests(_TemporaryStatusCache):
             stats = service.get_account_folder_stats_via_graph(_ACCOUNT, ["Inbox"])
         helper_stats.assert_called_once_with(_ACCOUNT)
         self.assertEqual(stats, {"Inbox": (1, 2)})
+
+    def test_busy_helper_is_not_waited_for(self) -> None:
+        service = MailService(registry=mock.Mock())
+        with (
+            mock.patch.object(
+                service, "account_may_contact_server", return_value=True
+            ),
+            mock.patch.object(
+                service,
+                "get_oauth2_access_token_for_account",
+                side_effect=CamelHelperBusy("busy", busy_method="download"),
+            ) as token,
+            mock.patch(
+                "post.mail.eds.graph_folder_counts."
+                "fetch_mail_folder_counts_by_display_name"
+            ) as fetch,
+        ):
+            stats = service.get_account_folder_stats_via_graph(_ACCOUNT, ["Inbox"])
+        self.assertEqual(stats, {})
+        fetch.assert_not_called()
+        self.assertLessEqual(token.call_args.kwargs["wait_timeout"], 5.0)
 
 
 class SidebarCountPollTests(unittest.TestCase):

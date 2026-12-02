@@ -300,6 +300,10 @@ CANCEL_SCOPE_BACKGROUND = "background"
 # an error. The call that holds the lock keeps running (#494). The holder is
 # one queued operation at most (#549), so this matches a single body read.
 _INTERACTIVE_HELPER_WAIT_SECONDS = float(_MESSAGE_READ_TIMEOUT_SECONDS)
+# The folder count poll asks a helper for an OAuth token. It gives up after this
+# long on a helper busy with a download instead of holding up the next accounts
+# (#587).
+_COUNT_POLL_HELPER_WAIT_SECONDS = 3.0
 # The queue flush waits at most this long for interactive helper work before it
 # takes the lock for its next operation (#549).
 _FLUSH_YIELD_MAX_SECONDS = 30.0
@@ -2303,14 +2307,19 @@ class MailService:
         return "gmail" in label or "google mail" in label
 
     def get_oauth2_access_token_for_account(
-        self, account_uid: str
+        self, account_uid: str, *, wait_timeout: float | None = None
     ) -> str | None:
-        """Return a Graph/OAuth access token (helper or mail I/O thread)."""
+        """Return a Graph/OAuth access token (helper or mail I/O thread).
+
+        ``wait_timeout`` bounds the wait for a busy account helper and raises
+        ``CamelHelperBusy`` when it expires (#587).
+        """
         if camel_helpers_enabled():
             return self._camel_helper_call(
                 "get_oauth2_access_token_for_account",
                 account_uid,
                 [account_uid],
+                wait_timeout=wait_timeout,
             )
         return run_on_mail_thread(
             self._get_oauth2_access_token_for_account_unlocked, account_uid
@@ -2362,10 +2371,20 @@ class MailService:
 
         Obtains the OAuth token with a short mail-thread call, then performs
         Soup Graph requests on the caller thread (``post-graph-http``).
+
+        A helper busy with a long download is not waited for: the poll walks
+        the accounts one after another, so waiting would hold up every account
+        behind it (#587). The rows keep their counts until the next poll.
         """
         if not self.account_may_contact_server(account_uid):
             return self._cached_account_folder_stats(account_uid)
-        token = self.get_oauth2_access_token_for_account(account_uid)
+        try:
+            token = self.get_oauth2_access_token_for_account(
+                account_uid, wait_timeout=_COUNT_POLL_HELPER_WAIT_SECONDS
+            )
+        except CamelHelperBusy:
+            log.debug("Graph count poll skipped, helper busy: %s", account_uid)
+            return {}
         if not token:
             # Dead GOA auth: badge via EnsureCredentials, then Camel fallback (#478).
             run_on_mail_thread(
@@ -11999,6 +12018,23 @@ class MailService:
             # to index_caught_up (#588). Holding as many messages as Graph and
             # the saved STATUS report is complete (#587).
             graph_total = session.get("graph_total")
+            if (
+                behind_status
+                and graph_total is None
+                and allow_refresh
+                and not local_only
+                and (backend or "").lower() == "microsoft365"
+                and "/" not in folder_name
+                and not session.get("graph_total_asked")
+            ):
+                # Leaving the folder drops the session, so a reopened folder has
+                # no Graph total yet. Ask once before starting a refresh that
+                # may only re-walk what is already held (#587).
+                session["graph_total_asked"] = True
+                self._seed_heavy_folder_status_from_graph_unlocked(
+                    account_uid, folder_name, local_indexed=len(messages)
+                )
+                graph_total = session.get("graph_total")
             server_total_reached = graph_total is not None and len(
                 folder_get_uids(folder)
             ) >= max(graph_total, status_total if status_trusted else 0)
