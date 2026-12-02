@@ -635,6 +635,83 @@ class FolderIndexIdentityUpsertTests(unittest.TestCase):
         self.assertNotIn("uid-dup", by_uid)
 
 
+class LiveDuplicateIdentityTests(unittest.TestCase):
+    """Two UIDs that are both live are separate server items (#589)."""
+
+    @staticmethod
+    def _row(uid: str, **extra: object) -> dict:
+        return {"uid": uid, "message_id_hash": 12345, "subject": "Hello", **extra}
+
+    def test_upsert_keeps_both_live_uids(self) -> None:
+        live = {"a", "b", "c"}
+        for with_index in (True, False):
+            with self.subTest(with_index=with_index):
+                by_uid: dict = {}
+                by_identity: dict | None = {} if with_index else None
+                replaced = [
+                    upsert_folder_index_by_identity(
+                        by_uid,
+                        self._row(uid),
+                        prefer_uids=live,
+                        by_identity=by_identity,
+                    )
+                    for uid in ("a", "b", "c")
+                ]
+                self.assertEqual(replaced, [None, None, None])
+                self.assertEqual(set(by_uid), live)
+
+    def test_upserting_a_live_uid_again_updates_it_in_place(self) -> None:
+        live = {"a", "b"}
+        by_uid: dict = {}
+        by_identity: dict = {}
+        for uid in ("a", "b"):
+            upsert_folder_index_by_identity(
+                by_uid, self._row(uid), prefer_uids=live, by_identity=by_identity
+            )
+        upsert_folder_index_by_identity(
+            by_uid,
+            self._row("a", subject="Changed"),
+            prefer_uids=live,
+            by_identity=by_identity,
+        )
+        self.assertEqual(set(by_uid), live)
+        self.assertEqual(by_uid["a"]["subject"], "Changed")
+
+    def test_stale_uid_still_merges_into_a_live_one(self) -> None:
+        by_uid: dict = {}
+        by_identity: dict = {}
+        for uid in ("stale", "a", "b"):
+            upsert_folder_index_by_identity(
+                by_uid,
+                self._row(uid),
+                prefer_uids={"a", "b"},
+                by_identity=by_identity,
+            )
+        self.assertEqual(set(by_uid), {"a", "b"})
+
+    def test_normalize_keeps_live_uids(self) -> None:
+        by_uid = normalize_folder_index_by_uid(
+            [self._row("a"), self._row("b"), self._row("stale")],
+            prefer_uids={"a", "b"},
+        )
+        self.assertEqual(set(by_uid), {"a", "b"})
+
+    def test_dedupe_keeps_live_uids(self) -> None:
+        deduped = dedupe_folder_index_messages(
+            [self._row("a"), self._row("stale"), self._row("b")],
+            prefer_uids={"a", "b"},
+        )
+        self.assertEqual([row["uid"] for row in deduped], ["a", "b"])
+
+    def test_union_keeps_live_uids_of_the_primary(self) -> None:
+        from post.mail.message_list_state import union_folder_index_messages
+
+        unioned = union_folder_index_messages(
+            [self._row("a"), self._row("b")], [self._row("stale")]
+        )
+        self.assertEqual({row["uid"] for row in unioned}, {"a", "b"})
+
+
 class UnionFolderIndexMessagesTests(unittest.TestCase):
     def test_keeps_extra_only_rows(self) -> None:
         from post.mail.message_list_state import union_folder_index_messages

@@ -419,6 +419,7 @@ def upsert_folder_index_by_identity(
     this scans ``by_uid`` and is O(n) per call — too slow for large Archives.
 
     Returns the replaced (removed) UID when RestId A→B remap occurs, else None.
+    Two UIDs that are both in ``prefer_uids`` are live items and both stay (#589).
     """
     uid = str(message.get("uid") or "")
     if not uid:
@@ -462,6 +463,12 @@ def upsert_folder_index_by_identity(
 
     old_preferred = old_uid in prefer
     new_preferred = uid in prefer
+    if old_preferred and new_preferred:
+        # Both UIDs are live: separate items on the server, not a remap (#589).
+        by_uid[uid] = incoming
+        if by_identity is not None:
+            by_identity[key] = uid
+        return None
     if new_preferred or not old_preferred:
         by_uid.pop(old_uid, None)
         by_uid[uid] = incoming
@@ -645,6 +652,12 @@ def dedupe_folder_index_messages(
             for msg in group
             if str(msg.get("uid") or "") in prefer
         ]
+        if len(preferred) > 1:
+            # Live rows are separate server items, not remaps (#589).
+            deduped.extend(
+                by_uid.get(str(msg.get("uid") or ""), msg) for msg in preferred
+            )
+            continue
         if preferred:
             chosen = preferred[-1]
         else:
