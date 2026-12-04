@@ -136,6 +136,7 @@ from post.mail.send_queue import (
     format_stop_sending_error_toast,
     format_stop_sending_toast,
     has_pending_send_delay,
+    is_outbound_due_for_retry,
     list_parked_outbound_messages,
     list_pending_delayed_outbound_messages,
     list_queued_messages,
@@ -204,6 +205,8 @@ log = logging.getLogger(__name__)
 MESSAGE_LIST_SYNC_STATUS = "Syncing with Server"
 # Local page check while a folder is open. The 30s poll stays the server backstop.
 _OPEN_FOLDER_RECONCILE_SECONDS = 5
+# How often a send that failed while online is tried again (#584).
+_OUTBOX_RETRY_SECONDS = 300
 
 _SIDEBAR_TOP_INSET = 12
 _SEARCH_PROGRESS_UI_INTERVAL_US = 100_000
@@ -336,6 +339,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._mail,
             on_outbox_changed=self._on_outbox_changed,
             on_send_error=self._on_delayed_send_error,
+            on_send_queued=self._set_status,
         )
         self._mail.set_password_prompt(self._prompt_account_password)
         self._mail.set_account_health_changed_callback(self._on_account_health_changed)
@@ -796,6 +800,7 @@ class MainWindow(Adw.ApplicationWindow):
         monitor.connect("notify::network-available", self._on_network_available_changed)
         self._refresh_status_display()
         GLib.timeout_add_seconds(2, self._flush_send_queue_on_startup)
+        GLib.timeout_add_seconds(_OUTBOX_RETRY_SECONDS, self._on_outbox_retry_tick)
 
     def _flush_send_queue_on_startup(self) -> bool:
         self._flush_all_offline_queues_idle()
@@ -849,15 +854,35 @@ class MainWindow(Adw.ApplicationWindow):
         self._flush_operation_queue_idle()
         self._flush_draft_queue_idle()
 
-    def _flush_send_queue_idle(self, *, force: bool = False) -> bool:
+    def _on_outbox_retry_tick(self) -> bool:
+        """Retry sends that failed while the network stayed available (#584)."""
+        if self._is_closing:
+            return False
+        if self._network_available and any(
+            is_outbound_due_for_retry(message)
+            for _queue_id, message in list_queued_outbound_messages()
+        ):
+            self._flush_send_queue_idle(retry_only=True)
+        return True
+
+    def _flush_send_queue_idle(
+        self, *, force: bool = False, retry_only: bool = False
+    ) -> bool:
         self._mail.submit_interactive(
-            "flush_send_queue", self._flush_send_queue_worker, force=force
+            "flush_send_queue",
+            self._flush_send_queue_worker,
+            force=force,
+            retry_only=retry_only,
         )
         return False
 
-    def _flush_send_queue_worker(self, *, force: bool = False) -> None:
+    def _flush_send_queue_worker(
+        self, *, force: bool = False, retry_only: bool = False
+    ) -> None:
         try:
-            result = self._mail.flush_send_queue(force=force)
+            result = self._mail.flush_send_queue(
+                force=force, retry_only=retry_only
+            )
         except Exception:
             log.exception("Failed to flush outbound send queue")
             return

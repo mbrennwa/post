@@ -85,6 +85,7 @@ from post.mail.network_errors import (
     log_mail_error,
 )
 from post.mail.send_errors import (
+    SendDeferred,
     SendError,
     SendQueued,
     SentCopyNotFiled,
@@ -350,6 +351,8 @@ def _run_outbound_send_worker(
         except SendQueued as exc:
             if on_outbox_changed is not None:
                 GLib.idle_add(_notify_outbox_changed, on_outbox_changed)
+            if isinstance(exc, SendDeferred) and parent is not None:
+                GLib.idle_add(_show_send_error_toast, parent, exc.user_message)
             GLib.idle_add(
                 _finish_outbound_send,
                 parent,

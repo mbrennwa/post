@@ -14,7 +14,7 @@ gi.require_version("GLib", "2.0")
 from gi.repository import GLib
 
 from .camel_runtime import CamelHelperBusy
-from .send_errors import _is_localhost_refused
+from .send_errors import SendDeferred, SendRejected, _is_localhost_refused
 
 OFFLINE_FOLDER_MESSAGE = "Offline — folders unavailable until you reconnect."
 OFFLINE_MESSAGE_READ_MESSAGE = (
@@ -159,6 +159,9 @@ def is_network_unavailable_error(exc: BaseException) -> bool:
 
 def is_sign_in_required_error(exc: BaseException) -> bool:
     """Return True when the account needs interactive re-authentication."""
+    if isinstance(exc, (SendDeferred, SendRejected)):
+        # These quote the server, e.g. "Relay access denied".
+        return False
     lowered = _error_text(exc).lower()
     return any(
         token in lowered

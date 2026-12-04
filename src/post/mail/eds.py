@@ -107,12 +107,17 @@ from .send_errors import (
     MESSAGE_QUEUED,
     SENT_COPY_NOT_SAVED,
     SYSTEM_MAIL_EXTERNAL_RECIPIENTS,
+    SendDeferred,
     SendError,
     SendQueued,
+    SendRejected,
     SentCopyNotFiled,
     format_outbox_failure_toast,
     format_sent_copy_failure_toast,
     is_permanent_send_error,
+    POSTPONE_LIMIT_SECONDS,
+    postponed_too_long_error,
+    server_rejection_error,
     user_send_error_message,
 )
 from .draft_queue import (
@@ -157,6 +162,7 @@ from .network_errors import (
 from .send_queue import (
     QueuedOutboundMessage,
     enqueue_outbound_message,
+    is_outbound_due_for_retry,
     is_outbound_parked,
     is_outbound_ready_to_send,
     list_queued_outbound_messages,
@@ -165,6 +171,8 @@ from .send_queue import (
     mark_outbound_submitted,
     park_outbound_message,
     remember_outbound_mime_identifiers,
+    set_outbound_postponed_since,
+    set_outbound_retry_pending,
     remove_queued_outbound_message,
     set_outbound_sent_copy_error,
 )
@@ -269,7 +277,15 @@ log = logging.getLogger(__name__)
 # Delivery errors rebuilt from the account helper's reply (#580).
 _HELPER_DELIVERY_ERRORS: dict[str, type[Exception]] = {
     cls.__name__: cls
-    for cls in (SendError, SendQueued, SentCopyNotFiled, ValueError, FileNotFoundError)
+    for cls in (
+        SendError,
+        SendQueued,
+        SendDeferred,
+        SendRejected,
+        SentCopyNotFiled,
+        ValueError,
+        FileNotFoundError,
+    )
 }
 
 # EDS also lists RSS feeds, search folders, etc. as "Mail Account" sources.
@@ -2254,7 +2270,9 @@ class MailService:
                 # One retry after a crashed helper. Do not kill_account first — the
                 # process is already dead; an extra kill storms SIGKILL (-9) and
                 # races concurrent callers (#445).
-                if "camel helper process exited" in text or "not running" in text:
+                if err_type in ("", "CamelHelperError") and (
+                    "camel helper process exited" in text or "not running" in text
+                ):
                     log.warning(
                         "Retrying camel helper call after exit account=%s method=%s",
                         account_uid,
@@ -4221,29 +4239,39 @@ class MailService:
         self._call_without_service_lock(_connect_transport)
         return transport
 
-    def flush_send_queue(self, *, force: bool = False) -> FlushSendQueueResult:
-        """Try to send queued outbox messages."""
+    def flush_send_queue(
+        self, *, force: bool = False, retry_only: bool = False
+    ) -> FlushSendQueueResult:
+        """Try to send queued outbox messages.
+
+        ``retry_only`` limits the pass to items waiting for a timed retry.
+        """
         if camel_helpers_enabled():
-            return self._flush_send_queue_via_helpers(force=force)
+            return self._flush_send_queue_via_helpers(
+                force=force, retry_only=retry_only
+            )
         if is_mail_io_thread():
-            return self._flush_send_queue_unlocked(force=force)
+            return self._flush_send_queue_unlocked(
+                force=force, retry_only=retry_only
+            )
         return get_mail_io_thread().run_sync(
-            self._flush_send_queue_unlocked, force=force
+            self._flush_send_queue_unlocked, force=force, retry_only=retry_only
         )
 
     def flush_account_send_queue(
-        self, account_uid: str, *, force: bool = False
+        self, account_uid: str, *, force: bool = False, retry_only: bool = False
     ) -> dict[str, Any]:
         """Flush one account's Outbox from inside its Camel helper."""
         if is_mail_io_thread():
             result = self._flush_send_queue_unlocked(
-                force=force, account_uid=account_uid
+                force=force, account_uid=account_uid, retry_only=retry_only
             )
         else:
             result = get_mail_io_thread().run_sync(
                 self._flush_send_queue_unlocked,
                 force=force,
                 account_uid=account_uid,
+                retry_only=retry_only,
             )
         return {
             "sent": result.sent,
@@ -4254,10 +4282,12 @@ class MailService:
         }
 
     def _flush_send_queue_via_helpers(
-        self, *, force: bool
+        self, *, force: bool, retry_only: bool = False
     ) -> FlushSendQueueResult:
         counts: dict[str, int] = {}
         for _queue_id, message in list_queued_outbound_messages():
+            if retry_only and not is_outbound_due_for_retry(message):
+                continue
             counts[message.account_uid] = counts.get(message.account_uid, 0) + 1
         sent = 0
         parked_count = 0
@@ -4275,7 +4305,7 @@ class MailService:
                     "flush_account_send_queue",
                     account_uid,
                     [account_uid],
-                    {"force": force},
+                    {"force": force, "retry_only": retry_only},
                     timeout=timeout,
                 )
             except CamelHelperError as exc:
@@ -4764,6 +4794,11 @@ class MailService:
                         queue_id,
                     )
         already_submitted = queued_item is not None and queued_item.submitted
+        postponed_since = (
+            queued_item.postponed_since if queued_item is not None else None
+        )
+        # Set again below only if this attempt also ends in a retry.
+        self._set_outbound_retry(queue_id, False)
 
         message = build_plain_mime_message(
             **compose_kwargs,
@@ -4870,7 +4905,17 @@ class MailService:
             network_exc: BaseException = (
                 TimeoutError() if cancellable.is_cancelled() else exc
             )
-            if is_queueable_network_error(network_exc):
+            rejection = None
+            if not cancellable.is_cancelled() and exc.matches(
+                Camel.error_quark(), Camel.Error.ERROR_GENERIC
+            ):
+                rejection = server_rejection_error(exc.message)
+            if isinstance(rejection, SendDeferred) or (
+                rejection is None and is_queueable_network_error(network_exc)
+            ):
+                log.warning(
+                    "Send postponed account=%s: %s", account_uid, exc.message
+                )
                 if queue_id is None and not from_queue:
                     self._queue_outbound_message_unlocked(
                         account_uid=account_uid,
@@ -4883,7 +4928,24 @@ class MailService:
                         references=references,
                         attachments=attachments,
                     )
-                raise SendQueued(MESSAGE_QUEUED) from exc
+                if isinstance(rejection, SendDeferred):
+                    now = time.time()
+                    since = postponed_since if postponed_since is not None else now
+                    if now - since >= POSTPONE_LIMIT_SECONDS:
+                        # Wording may call a permanent refusal temporary; do
+                        # not retry it forever (#583).
+                        log.warning(
+                            "Send postponed for over %ds; holding account=%s",
+                            POSTPONE_LIMIT_SECONDS,
+                            account_uid,
+                        )
+                        self._set_outbound_postponed_since(queue_id, None)
+                        raise postponed_too_long_error(rejection) from exc
+                    self._set_outbound_postponed_since(queue_id, since)
+                self._set_outbound_retry(queue_id, True)
+                raise rejection or SendQueued(MESSAGE_QUEUED) from exc
+            # Any other outcome ends a run of postponements.
+            self._set_outbound_postponed_since(queue_id, None)
             if cancellable.is_cancelled():
                 log.warning(
                     "Send timed out after %ds account=%s",
@@ -4897,7 +4959,7 @@ class MailService:
                 time.monotonic() - send_start,
                 exc.message,
             )
-            raise SendError(user_send_error_message(exc)) from exc
+            raise rejection or SendError(user_send_error_message(exc)) from exc
         finally:
             timer.cancel()
             if transport is not None:
@@ -4944,6 +5006,24 @@ class MailService:
         # Gmail saves SMTP submissions even when Camel cannot report the copy.
         host = (settings.get_host() or "").lower().rstrip(".")
         return host in {"smtp.gmail.com", "smtp.googlemail.com"}
+
+    def _set_outbound_postponed_since(
+        self, queue_id: str | None, since: float | None
+    ) -> None:
+        if not queue_id:
+            return
+        try:
+            set_outbound_postponed_since(queue_id, since)
+        except FileNotFoundError:
+            log.debug("Outbox item %s vanished before its postpone time", queue_id)
+
+    def _set_outbound_retry(self, queue_id: str | None, pending: bool) -> None:
+        if not queue_id:
+            return
+        try:
+            set_outbound_retry_pending(queue_id, pending)
+        except FileNotFoundError:
+            log.debug("Outbox item %s vanished before its retry state", queue_id)
 
     def _mark_outbound_submitted(
         self, queue_id: str | None, *, server_saved_copy: bool = False
@@ -5020,7 +5100,11 @@ class MailService:
         )
 
     def _flush_send_queue_unlocked(
-        self, *, force: bool = False, account_uid: str | None = None
+        self,
+        *,
+        force: bool = False,
+        account_uid: str | None = None,
+        retry_only: bool = False,
     ) -> FlushSendQueueResult:
         sent = 0
         error_message: str | None = None
@@ -5035,6 +5119,8 @@ class MailService:
             if account_uid is not None and queued.account_uid != account_uid:
                 continue
             if queued.account_uid in skip_accounts:
+                continue
+            if retry_only and not is_outbound_due_for_retry(queued):
                 continue
             if not force and is_outbound_parked(queued):
                 continue
@@ -5070,6 +5156,9 @@ class MailService:
                             to=queued.to,
                         )
                         failed_account_uid = queued.account_uid
+                    continue
+                except SendDeferred:
+                    # The server answered, so later messages may still go out.
                     continue
                 except SendQueued:
                     break
