@@ -1924,6 +1924,7 @@ class MainWindow(Adw.ApplicationWindow):
                 dest_uids=dest_uids,
                 source_uids=source_uids,
                 op_type="archive",
+                moved_messages=list(result.get("moved_messages") or []),
             )
             GLib.idle_add(self._show_move_undo_toast, status_label)
             self._set_status(f"{status_label}  ·  Ctrl+Z to undo")
@@ -1983,6 +1984,7 @@ class MainWindow(Adw.ApplicationWindow):
             dest_uids=dest_uids,
             source_uids=source_uids,
             op_type=op_type,
+            moved_messages=list(result.get("moved_messages") or []),
         )
         self._set_status(f"{status_label}  ·  Ctrl+Z to undo")
 
@@ -7906,6 +7908,8 @@ class MainWindow(Adw.ApplicationWindow):
                 message_uids = [message_uid for _list_key, message_uid in pairs]
 
             self._suppress_sync_list_reload = (group_account, group_folder)
+            # Before the rows leave the list: Undo needs them (#592).
+            group_rows = self._message_rows_for_move(list_keys, message_uids)
 
             # Optimistic UI: remove rows immediately so Archive doesn't look
             # stuck while Camel transfer_messages_to_sync blocks (M365).
@@ -7924,17 +7928,18 @@ class MainWindow(Adw.ApplicationWindow):
                 folder_name: str = group_folder,
                 camel_uids: list[str] = list(message_uids),
                 ui_keys: list[str] = list(list_keys),
+                rows: list[dict] = group_rows,
             ) -> None:
                 error: Exception | None = None
                 result: dict | None = None
                 try:
                     if destination == "trash":
                         result = self._mail.move_messages_to_trash(
-                            account_uid, folder_name, camel_uids
+                            account_uid, folder_name, camel_uids, message_rows=rows
                         )
                     else:
                         result = self._mail.archive_messages(
-                            account_uid, folder_name, camel_uids
+                            account_uid, folder_name, camel_uids, message_rows=rows
                         )
                 except Exception as exc:
                     log.exception("Failed to move messages to %s", destination)
@@ -7978,13 +7983,15 @@ class MainWindow(Adw.ApplicationWindow):
         uids = list(uids)
         self._clear_move_undo()
         self._suppress_sync_list_reload = (account_uid, source_folder)
+        # Undo needs the rows once the move reached the server (#592).
+        rows = self._message_rows_for_move(list(uids), list(uids))
 
         def worker() -> None:
             error: Exception | None = None
             result: dict | None = None
             try:
                 result = self._mail.move_messages(
-                    account_uid, source_folder, dest_folder, uids
+                    account_uid, source_folder, dest_folder, uids, message_rows=rows
                 )
             except Exception as exc:
                 log.exception(
@@ -8036,6 +8043,35 @@ class MainWindow(Adw.ApplicationWindow):
             status_label=status_label,
         )
 
+    def _message_rows_for_move(
+        self, list_keys: list[str], message_uids: list[str]
+    ) -> list[dict]:
+        """Copies of the list rows for a move, keyed by Camel UID (#592).
+
+        ``list_keys`` and ``message_uids`` are parallel. Rows come from the
+        list view, else from the loaded folder page.
+        """
+        loaded = list(self._current_folder_messages or [])
+        rows: list[dict] = []
+        for list_key, message_uid in zip(list_keys, message_uids):
+            row = self._message_list_view.get_message(list_key)
+            if row is None:
+                row = next(
+                    (
+                        message
+                        for message in loaded
+                        if self._message_list_key(message) == list_key
+                        or str(message.get("uid") or "") == str(message_uid)
+                    ),
+                    None,
+                )
+            if row is None:
+                continue
+            copy = dict(row)
+            copy["uid"] = str(message_uid)
+            rows.append(copy)
+        return rows
+
     def _dismiss_undo_toast_only(self) -> None:
         if self._undo_toast is not None:
             self._undo_toast.dismiss()
@@ -8067,6 +8103,7 @@ class MainWindow(Adw.ApplicationWindow):
         source_uids: list[str] | None = None,
         op_type: str = "move_to_folder",
         awaiting_flush: bool = False,
+        moved_messages: list[dict] | None = None,
     ) -> bool:
         source = [str(uid) for uid in (source_uids or []) if uid]
         dest = [str(uid) for uid in (dest_uids or []) if uid]
@@ -8081,6 +8118,11 @@ class MainWindow(Adw.ApplicationWindow):
             "dest_uids": dest,
             "op_type": op_type,
             "awaiting_flush": awaiting_flush,
+            # Rows captured at move time: Undo finds the messages again from
+            # these once the move reached the server (#592).
+            "moved_messages": [
+                message for message in (moved_messages or []) if isinstance(message, dict)
+            ],
         }
         self._undo_move_action.set_enabled(not awaiting_flush)
         return True
@@ -8117,6 +8159,7 @@ class MainWindow(Adw.ApplicationWindow):
         dest_uids: list[str],
         source_uids: list[str] | None = None,
         op_type: str = "move_to_folder",
+        moved_messages: list[dict] | None = None,
     ) -> None:
         if not self._arm_move_undo(
             account_uid=account_uid,
@@ -8125,6 +8168,7 @@ class MainWindow(Adw.ApplicationWindow):
             dest_uids=dest_uids,
             source_uids=source_uids,
             op_type=op_type,
+            moved_messages=moved_messages,
         ):
             return
         self._show_move_undo_toast(label)
@@ -8176,8 +8220,9 @@ class MainWindow(Adw.ApplicationWindow):
         self._pending_move_undo = undo
         if undo.get("awaiting_flush"):
             dest_folder = undo.get("dest_folder") or ""
-            dest_uids = list(undo.get("dest_uids") or [])
-            if dest_folder and dest_uids:
+            if dest_folder:
+                # Without destination UIDs the reverse finds the messages
+                # again from the rows captured at move time (#592).
                 undo["awaiting_flush"] = False
                 self._pending_move_undo = None
                 self._run_immediate_reverse_undo(dict(undo))
@@ -8185,7 +8230,7 @@ class MainWindow(Adw.ApplicationWindow):
                 self._clear_move_undo()
                 show_error_toast(
                     self,
-                    "Could not undo: destination unknown after sync",
+                    "Could not undo: destination folder unknown",
                 )
             return
         self._undo_move_action.set_enabled(True)
@@ -8218,33 +8263,28 @@ class MainWindow(Adw.ApplicationWindow):
                     for uid in (cancel_result.get("in_flight_uids") or [])
                     if uid
                 ]
-                dest_folder = str(undo.get("dest_folder") or "")
-                dest_uids = [
-                    str(uid) for uid in (undo.get("dest_uids") or []) if uid
-                ]
+                # Neither cancelled nor in flight: already on the server (#592).
+                settled = set(cancelled) | set(in_flight)
+                landed = [uid for uid in source_uids if uid not in settled]
 
                 if in_flight:
                     GLib.idle_add(
                         self._on_move_undo_awaiting_flush,
                         undo,
-                        in_flight,
+                        in_flight + landed,
                         cancelled,
                         cancel_result,
                     )
                     return
 
-                if dest_uids and dest_folder:
-                    result = self._mail.move_messages_immediate(
-                        undo["account_uid"],
-                        dest_folder,
-                        undo["source_folder"],
-                        dest_uids,
-                    )
-                elif cancelled:
+                if landed or not source_uids:
+                    result = self._reverse_landed_messages(undo, landed)
+                else:
                     result = {
                         "moved_uids": cancelled,
                         "source_folder": undo["source_folder"],
-                        "destination_folder": dest_folder or undo["source_folder"],
+                        "destination_folder": str(undo.get("dest_folder") or "")
+                        or undo["source_folder"],
                         "source_folder_unread": cancel_result.get(
                             "source_folder_unread", -1
                         ),
@@ -8255,10 +8295,6 @@ class MainWindow(Adw.ApplicationWindow):
                         "destination_folder_total": -1,
                         "cancelled": True,
                     }
-                else:
-                    raise RuntimeError(
-                        "Could not undo: messages already left the folder"
-                    )
             except Exception as exc:
                 log.exception("Failed to undo message move")
                 error = exc
@@ -8277,7 +8313,11 @@ class MainWindow(Adw.ApplicationWindow):
         cancelled: list[str],
         cancel_result: dict,
     ) -> bool:
-        """Finish cancelled UIDs now; reverse the in-flight set when flush reports (#499)."""
+        """Finish cancelled UIDs now; reverse the rest when flush reports (#499).
+
+        ``in_flight`` also holds UIDs that already landed: they are reversed
+        together with the in-flight ones once the flush reports (#592).
+        """
         if cancelled:
             account_uid = undo["account_uid"]
             source_folder = undo["source_folder"]
@@ -8308,6 +8348,7 @@ class MainWindow(Adw.ApplicationWindow):
             source_uids=in_flight,
             op_type=str(undo.get("op_type") or "move_to_folder"),
             awaiting_flush=True,
+            moved_messages=list(undo.get("moved_messages") or []),
         )
         self._set_status("Restoring messages…")
         return False
@@ -8317,20 +8358,10 @@ class MainWindow(Adw.ApplicationWindow):
             error: Exception | None = None
             result: dict | None = None
             try:
-                dest_folder = str(undo.get("dest_folder") or "")
-                dest_uids = [
-                    str(uid) for uid in (undo.get("dest_uids") or []) if uid
+                landed = [
+                    str(uid) for uid in (undo.get("source_uids") or []) if uid
                 ]
-                if not dest_folder or not dest_uids:
-                    raise RuntimeError(
-                        "Could not undo: destination unknown after sync"
-                    )
-                result = self._mail.move_messages_immediate(
-                    undo["account_uid"],
-                    dest_folder,
-                    undo["source_folder"],
-                    dest_uids,
-                )
+                result = self._reverse_landed_messages(undo, landed)
             except Exception as exc:
                 log.exception("Failed to undo message move after flush")
                 error = exc
@@ -8341,6 +8372,56 @@ class MainWindow(Adw.ApplicationWindow):
         self._set_status("Restoring messages…")
         self._mail.begin_folder_transfer()
         self._mail.submit_interactive("undo_message_move_after_flush", worker)
+
+    def _reverse_landed_messages(self, undo: dict, landed: list[str]) -> dict:
+        """Move messages that already reached the server back (worker thread).
+
+        Uses the destination UIDs when they cover exactly these messages.
+        Otherwise the messages are found again in the destination from the
+        rows captured at move time (#592).
+        """
+        account_uid = undo["account_uid"]
+        source_folder = undo["source_folder"]
+        dest_folder = str(undo.get("dest_folder") or "")
+        dest_uids = [str(uid) for uid in (undo.get("dest_uids") or []) if uid]
+        if not dest_folder:
+            raise RuntimeError("Could not undo: destination folder unknown")
+        if dest_uids and (not landed or len(dest_uids) == len(landed)):
+            return self._mail.move_messages_immediate(
+                account_uid, dest_folder, source_folder, dest_uids
+            )
+        wanted = set(landed)
+        rows = [
+            row
+            for row in (undo.get("moved_messages") or [])
+            if isinstance(row, dict) and str(row.get("uid") or "") in wanted
+        ]
+        if not rows:
+            raise RuntimeError(
+                f"Could not undo: {self._message_count_text(len(landed))} "
+                f"not found in {dest_folder}"
+            )
+        result = dict(
+            self._mail.restore_moved_messages(
+                account_uid, source_folder, dest_folder, rows
+            )
+            or {}
+        )
+        restored = int(result.get("restored_count") or 0)
+        missing = int(result.get("missing_count") or 0) + max(
+            0, len(landed) - len(rows)
+        )
+        if restored <= 0:
+            raise RuntimeError(
+                f"Could not undo: {self._message_count_text(len(landed))} "
+                f"not found in {dest_folder}"
+            )
+        result["missing_count"] = missing
+        return result
+
+    @staticmethod
+    def _message_count_text(count: int) -> str:
+        return "1 message" if count == 1 else f"{count} messages"
 
     def _on_move_undo_finished(
         self,
@@ -8410,6 +8491,15 @@ class MainWindow(Adw.ApplicationWindow):
                     self._current_account, self._current_folder
                 )
 
+        missing = int(result.get("missing_count") or 0)
+        if missing > 0:
+            show_error_toast(
+                self,
+                f"Undo incomplete: {self._message_count_text(missing)} "
+                f"not found in {dest_folder}",
+            )
+            self._set_status("Move partly undone")
+            return False
         self._set_status("Move undone")
         return False
 
@@ -8486,6 +8576,7 @@ class MainWindow(Adw.ApplicationWindow):
         )
         dest_folder = str(result.get("destination_folder") or "")
         dest_uids = [str(uid) for uid in (result.get("destination_uids") or []) if uid]
+        moved_messages = list(result.get("moved_messages") or [])
         if not dest_folder:
             move_state = self._sidebar.get_move_menu_state(account_uid, source_folder)
             if destination == "trash":
@@ -8505,6 +8596,7 @@ class MainWindow(Adw.ApplicationWindow):
                     dest_uids=dest_uids,
                     source_uids=moved_uids,
                     op_type=op_type,
+                    moved_messages=moved_messages,
                 )
             self._set_status(
                 self._queued_sync_status(
@@ -8527,6 +8619,7 @@ class MainWindow(Adw.ApplicationWindow):
                 dest_uids=dest_uids,
                 source_uids=moved_uids,
                 op_type=op_type,
+                moved_messages=moved_messages,
             )
             self._set_status(f"{status_label}  ·  Ctrl+Z to undo")
         elif moved_uids:
@@ -8540,6 +8633,7 @@ class MainWindow(Adw.ApplicationWindow):
                 dest_uids=[],
                 source_uids=moved_uids,
                 op_type=op_type,
+                moved_messages=moved_messages,
             )
             self._set_status(f"{status_label}  ·  Ctrl+Z to undo")
         else:

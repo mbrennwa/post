@@ -44,6 +44,7 @@ from . import folder_index_cache
 from . import folder_role_cache
 from . import folder_status_cache
 from . import graph_folder_counts
+from . import graph_messages
 from .lane_dispatch import (
     EpicLane,
     default_queue_for_lane,
@@ -332,6 +333,9 @@ _TRANSFER_MESSAGE_BATCH_SIZE = 50
 # (#404). Bulk Archive All must not wait on a 29k-folder refresh.
 _TRANSFER_DEST_REFRESH_TIMEOUT_SECONDS = 8
 _TRANSFER_DEST_RESOLVE_MAX = 20
+# Undo of a move that already reached the server refreshes the destination to
+# find the messages again (#592). The user is waiting, so allow longer.
+_UNDO_DEST_REFRESH_TIMEOUT_SECONDS = 30
 _TRANSFER_DEST_SYNC_MAX = 20
 # Everything after a successful move (summary prune, learning destination UIDs,
 # fetching their bodies) is best-effort. It shares this one budget and is
@@ -341,6 +345,14 @@ _TRANSFER_TAIL_TIMEOUT_SECONDS = 15
 # A pending-removal marker with no queued operation behind it is dropped once
 # it is this old (#549).
 _ORPHAN_PENDING_MIN_AGE_SECONDS = 120.0
+
+
+def _int_or_unknown(value: Any) -> int:
+    """Return ``value`` as int, or -1 when it is missing or not a number."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return -1
 
 
 def _run_on_gtk_thread(callback: Callable[[], None]) -> bool:
@@ -6838,6 +6850,7 @@ class MailService:
         *,
         source_folder_unread: int,
         source_folder_total: int,
+        message_rows: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if not message_uids:
             return {
@@ -6845,7 +6858,9 @@ class MailService:
                 "source_folder_unread": source_folder_unread,
                 "source_folder_total": source_folder_total,
             }
-        result = self.archive_messages(account_uid, folder_name, message_uids)
+        result = self.archive_messages(
+            account_uid, folder_name, message_uids, message_rows=message_rows
+        )
         result["archived_count"] = len(result.get("moved_uids") or [])
         return result
 
@@ -6867,6 +6882,7 @@ class MailService:
                 read_uids,
                 source_folder_unread=unread,
                 source_folder_total=total,
+                message_rows=messages,
             )
         return run_on_mail_thread(
             self._archive_read_messages_unlocked, account_uid, folder_name
@@ -6908,6 +6924,7 @@ class MailService:
                 uids,
                 source_folder_unread=unread,
                 source_folder_total=total,
+                message_rows=messages,
             )
         return run_on_mail_thread(
             self._archive_read_unflagged_messages_unlocked,
@@ -6931,6 +6948,7 @@ class MailService:
                 all_uids,
                 source_folder_unread=unread,
                 source_folder_total=total,
+                message_rows=messages,
             )
         return run_on_mail_thread(
             self._archive_all_messages_unlocked, account_uid, folder_name
@@ -12737,7 +12755,12 @@ class MailService:
         )
 
     def move_messages_to_trash(
-        self, account_uid: str, folder_name: str, message_uids: list[str]
+        self,
+        account_uid: str,
+        folder_name: str,
+        message_uids: list[str],
+        *,
+        message_rows: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if camel_helpers_enabled():
             return self._local_first_transfer(
@@ -12746,6 +12769,7 @@ class MailService:
                 message_uids,
                 op_type="move_to_trash",
                 destination_folder=None,
+                message_rows=message_rows,
             )
         return run_on_mail_thread(
             self._move_messages_to_trash_unlocked,
@@ -12755,8 +12779,19 @@ class MailService:
         )
 
     def archive_messages(
-        self, account_uid: str, folder_name: str, message_uids: list[str]
+        self,
+        account_uid: str,
+        folder_name: str,
+        message_uids: list[str],
+        *,
+        message_rows: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        """Archive ``message_uids``.
+
+        ``message_rows`` are the caller's list rows for these messages; Undo
+        uses them to find the messages again after the move reached the
+        server (#592). The UI process keeps no folder index with helpers on.
+        """
         if camel_helpers_enabled():
             return self._local_first_transfer(
                 account_uid,
@@ -12764,6 +12799,7 @@ class MailService:
                 message_uids,
                 op_type="archive",
                 destination_folder=None,
+                message_rows=message_rows,
             )
         return run_on_mail_thread(
             self._archive_messages_unlocked,
@@ -12778,6 +12814,8 @@ class MailService:
         source_folder: str,
         destination_folder: str,
         message_uids: list[str],
+        *,
+        message_rows: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if camel_helpers_enabled():
             return self._local_first_transfer(
@@ -12786,6 +12824,7 @@ class MailService:
                 message_uids,
                 op_type="move_to_folder",
                 destination_folder=destination_folder,
+                message_rows=message_rows,
             )
         return run_on_mail_thread(
             self._move_messages_unlocked,
@@ -12906,6 +12945,211 @@ class MailService:
             folder_name,
             message_uids,
         )
+
+    def restore_moved_messages(
+        self,
+        account_uid: str,
+        source_folder: str,
+        destination_folder: str,
+        messages: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Move already-moved messages back when their new UIDs are unknown (#592).
+
+        ``messages`` are the folder-index rows captured at move time. The
+        messages are found again in ``destination_folder`` and moved back to
+        ``source_folder``. The result is shaped like a reverse move (source is
+        ``destination_folder``) plus ``restored_count`` and ``missing_count``.
+        """
+        if camel_helpers_enabled():
+            result = self._camel_helper_call(
+                "restore_moved_messages",
+                account_uid,
+                [account_uid, source_folder, destination_folder, list(messages)],
+                timeout=180.0,
+            )
+            restored = result if isinstance(result, dict) else {}
+            rows = list(restored.get("messages") or [])
+            unread = _int_or_unknown(restored.get("destination_folder_unread"))
+            total = _int_or_unknown(restored.get("destination_folder_total"))
+            if rows or unread >= 0 or total >= 0:
+                # Mirror the helper's folder-index so the list shows them.
+                self._apply_restored_folder_messages(
+                    account_uid, source_folder, rows, unread=unread, total=total
+                )
+            return restored
+        return run_on_mail_thread(
+            self._restore_moved_messages_unlocked,
+            account_uid,
+            source_folder,
+            destination_folder,
+            messages,
+        )
+
+    def _restore_moved_messages_unlocked(
+        self,
+        account_uid: str,
+        source_folder: str,
+        destination_folder: str,
+        messages: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        rows = [dict(message) for message in messages if isinstance(message, dict)]
+        if self._transfer_backend_unlocked(account_uid) == "microsoft365":
+            return self._restore_moved_messages_graph_unlocked(
+                account_uid, source_folder, destination_folder, rows
+            )
+        return self._restore_moved_messages_camel_unlocked(
+            account_uid, source_folder, destination_folder, rows
+        )
+
+    def _restore_moved_messages_graph_unlocked(
+        self,
+        account_uid: str,
+        source_folder: str,
+        destination_folder: str,
+        rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Find the messages with Graph and move them back with Graph (#592).
+
+        Camel would have to refresh the destination (often a large Archive) to
+        learn the new ids, which hangs the helper (#549).
+        """
+        token = self._get_oauth2_access_token_for_account_unlocked(account_uid)
+        if not token:
+            raise RuntimeError("Could not undo: not signed in to the server")
+        send = graph_messages.make_graph_sender(token)
+        dest_id = graph_messages.resolve_folder_id(send, destination_folder)
+        source_id = graph_messages.resolve_folder_id(send, source_folder)
+        found = graph_messages.find_messages(send, dest_id, rows)
+        restored_rows: list[dict[str, Any]] = []
+        removed_dest_ids: list[str] = []
+        for offset in sorted(found):
+            dest_graph_id = found[offset]
+            try:
+                new_id = graph_messages.move_message(send, dest_graph_id, source_id)
+            except graph_messages.GraphRequestError:
+                log.warning("Graph move back failed during Undo", exc_info=True)
+                continue
+            row = dict(rows[offset])
+            row["uid"] = new_id
+            row.pop("moved_provisional", None)
+            restored_rows.append(row)
+            removed_dest_ids.append(dest_graph_id)
+        if restored_rows and not is_heavy_folder_name(source_folder):
+            # Let Camel learn the new ids so the restored rows open normally.
+            try:
+                folder = self._require_folder_unlocked(account_uid, source_folder)
+            except Exception:
+                log.debug("Could not open %s after Undo", source_folder, exc_info=True)
+            else:
+                self._refresh_destination_folder_bounded_unlocked(
+                    folder, timeout=_TRANSFER_DEST_REFRESH_TIMEOUT_SECONDS
+                )
+        return self._finish_restore_unlocked(
+            account_uid,
+            source_folder,
+            destination_folder,
+            restored_rows,
+            removed_dest_ids,
+            requested=len(rows),
+        )
+
+    def _restore_moved_messages_camel_unlocked(
+        self,
+        account_uid: str,
+        source_folder: str,
+        destination_folder: str,
+        rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Find the messages in the destination summary and MOVE them back (#592)."""
+        if not rows:
+            return self._finish_restore_unlocked(
+                account_uid, source_folder, destination_folder, [], [], requested=0
+            )
+        backend = self._transfer_backend_unlocked(account_uid)
+        dest = self._require_folder_unlocked(account_uid, destination_folder)
+        # The moved messages must be in the local summary to be found.
+        self._refresh_destination_folder_bounded_unlocked(
+            dest, timeout=_UNDO_DEST_REFRESH_TIMEOUT_SECONDS
+        )
+        dest_uids = self._find_moved_uids_in_folder_unlocked(
+            dest, rows, uid_limit=None, backend=backend or None
+        )
+        if not dest_uids:
+            return self._finish_restore_unlocked(
+                account_uid,
+                source_folder,
+                destination_folder,
+                [],
+                [],
+                requested=len(rows),
+            )
+        result = self._move_messages_unlocked(
+            account_uid, destination_folder, source_folder, dest_uids
+        )
+        moved = len(result.get("moved_uids") or [])
+        result = dict(result)
+        result["restored_count"] = moved
+        result["missing_count"] = max(0, len(rows) - moved)
+        return result
+
+    def _finish_restore_unlocked(
+        self,
+        account_uid: str,
+        source_folder: str,
+        destination_folder: str,
+        restored_rows: list[dict[str, Any]],
+        removed_dest_uids: list[str],
+        *,
+        requested: int,
+    ) -> dict[str, Any]:
+        """Patch both folder indexes after a Graph restore; build the result."""
+        unread, total = self._merge_restored_messages_into_folder_cache_unlocked(
+            account_uid, source_folder, restored_rows
+        )
+        dest_unread = dest_total = -1
+        if removed_dest_uids:
+            cached = self._folder_indexes.get((account_uid, destination_folder))
+            if cached is None:
+                disk = folder_index_cache.load(account_uid, destination_folder)
+                if disk is not None:
+                    dest_unread, dest_total = int(disk[1]), int(disk[2])
+            else:
+                dest_unread, dest_total = cached.unread, cached.total
+            restored_unread = sum(
+                1
+                for row in restored_rows
+                if not (row.get("flags") or {}).get("seen", False)
+            )
+            if dest_unread >= 0:
+                dest_unread = max(0, dest_unread - restored_unread)
+            if dest_total >= 0:
+                dest_total = max(0, dest_total - len(removed_dest_uids))
+            self._remove_messages_from_cache(
+                account_uid,
+                destination_folder,
+                removed_dest_uids,
+                dest_unread,
+                dest_total,
+            )
+        restored_uids = [str(row.get("uid") or "") for row in restored_rows]
+
+        def known(count: int) -> int | None:
+            # None: the UI leaves the sidebar count alone.
+            return count if count >= 0 else None
+
+        return {
+            "moved_uids": list(removed_dest_uids),
+            "destination_uids": restored_uids,
+            "messages": restored_rows,
+            "source_folder": destination_folder,
+            "source_folder_unread": known(dest_unread),
+            "source_folder_total": known(dest_total),
+            "destination_folder": source_folder,
+            "destination_folder_unread": known(unread),
+            "destination_folder_total": known(total),
+            "restored_count": len(restored_rows),
+            "missing_count": max(0, requested - len(restored_rows)),
+        }
 
     def mark_message_read(
         self, account_uid: str, folder_name: str, message_uid: str
@@ -14643,10 +14887,16 @@ class MailService:
         *,
         op_type: OperationType,
         destination_folder: str | None,
+        message_rows: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         uids = [str(uid) for uid in message_uids if uid]
         if not uids:
             return {"moved_uids": [], "queued": True}
+        # Rows for Undo: once the move reaches the server the destination UIDs
+        # are often unknown, so Undo finds the messages again from these (#592).
+        moved_messages = self._moved_message_rows(
+            account_uid, folder_name, uids, message_rows
+        )
         self._note_pending_local_removals(account_uid, folder_name, uids)
         source_unread, source_total = (
             self._optimistic_remove_messages_from_cache_unlocked(
@@ -14672,6 +14922,7 @@ class MailService:
         )
         return {
             "moved_uids": list(uids),
+            "moved_messages": moved_messages,
             "destination_uids": [],
             "source_folder": folder_name,
             "source_folder_unread": source_unread,
@@ -14681,6 +14932,46 @@ class MailService:
             "destination_folder_total": -1,
             "queued": True,
         }
+
+    def _moved_message_rows(
+        self,
+        account_uid: str,
+        folder_name: str,
+        message_uids: list[str],
+        given_rows: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Rows for ``message_uids``, in that order (#592).
+
+        Prefers the caller's rows. With helpers on, this process keeps no
+        folder index, so the index is only a fallback (in-process mode).
+        """
+        wanted = {str(uid) for uid in message_uids if uid}
+        if not wanted:
+            return []
+        rows: dict[str, dict[str, Any]] = {}
+        sources: list[list[dict[str, Any]]] = [list(given_rows or [])]
+        if not wanted.issubset(
+            {str(row.get("uid") or "") for row in given_rows or [] if isinstance(row, dict)}
+        ):
+            sources.append(self._folder_index_messages(account_uid, folder_name))
+        for source in sources:
+            for message in source:
+                if not isinstance(message, dict):
+                    continue
+                uid = str(message.get("uid") or "")
+                if uid in wanted and uid not in rows:
+                    rows[uid] = dict(message)
+        missing = len(wanted) - len(rows)
+        if missing:
+            log.warning(
+                "No list row for %d of %d moved message(s) in %s/%s; "
+                "Undo cannot find those after the move reaches the server",
+                missing,
+                len(wanted),
+                account_uid,
+                folder_name,
+            )
+        return [rows[str(uid)] for uid in message_uids if str(uid) in rows]
 
     def _local_first_set_flags(
         self,
@@ -15114,8 +15405,14 @@ class MailService:
                 moved_count=len(moved_uids),
             )
 
+            moved_set = set(moved_uids)
             return {
                 "moved_uids": moved_uids,
+                "moved_messages": [
+                    message
+                    for message in source_messages
+                    if str(message.get("uid") or "") in moved_set
+                ],
                 "destination_uids": destination_uids,
                 "source_folder": source_folder_name,
                 "source_folder_unread": source_unread,
