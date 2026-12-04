@@ -31,6 +31,8 @@ def show_toast(
 
     overlay = _toast_overlay_for(parent)
     toast = Adw.Toast.new(message)
+    # Subjects, addresses and server replies are text, not Pango markup.
+    toast.set_use_markup(False)
     toast.set_priority(priority)
     toast.set_timeout(timeout)
     overlay.add_toast(toast)

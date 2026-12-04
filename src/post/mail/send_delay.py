@@ -25,8 +25,10 @@ from .send_queue import (
     park_outbound_message,
 )
 from .send_errors import (
+    SendDeferred,
     SendQueued,
     SentCopyNotFiled,
+    format_outbound_item_label,
     format_outbox_failure_toast,
     format_sent_copy_failure_toast,
     is_permanent_send_error,
@@ -49,10 +51,12 @@ class OutboundSendDelayScheduler:
         *,
         on_outbox_changed: Callable[[], None] | None = None,
         on_send_error: Callable[[str], None] | None = None,
+        on_send_queued: Callable[[str], None] | None = None,
     ) -> None:
         self._mail = mail
         self._on_outbox_changed = on_outbox_changed
         self._on_send_error = on_send_error
+        self._on_send_queued = on_send_queued
         self._timer_ids: dict[str, int] = {}
 
     def reschedule_all(self) -> None:
@@ -136,8 +140,14 @@ class OutboundSendDelayScheduler:
                     to=message.to,
                 )
             )
-        except SendQueued:
+        except SendQueued as exc:
             log.debug("Delayed send deferred for outbox item %s", queue_id)
+            label = format_outbound_item_label(message.subject, message.to)
+            text = f"{label}: {exc.user_message}"
+            if isinstance(exc, SendDeferred):
+                self._notify_send_error_idle(text)
+            elif self._on_send_queued is not None:
+                GLib.idle_add(self._notify_send_queued, text)
         except Exception as exc:
             if is_sign_in_required_error(exc):
                 log.warning(
@@ -191,6 +201,11 @@ class OutboundSendDelayScheduler:
     def _notify_send_error(self, message: str) -> bool:
         if self._on_send_error is not None:
             self._on_send_error(message)
+        return False
+
+    def _notify_send_queued(self, message: str) -> bool:
+        if self._on_send_queued is not None:
+            self._on_send_queued(message)
         return False
 
     def _notify_outbox_changed(self) -> bool:

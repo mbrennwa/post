@@ -40,6 +40,9 @@ class QueuedOutboundMessage:
     submitted: bool = False
     sent_copy_error: str | None = None
     server_saved_copy: bool = False
+    retry_pending: bool = False
+    # When the server first postponed this message, for the hold limit (#583).
+    postponed_since: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -99,6 +102,12 @@ class QueuedOutboundMessage:
                 else None
             ),
             server_saved_copy=bool(data.get("server_saved_copy")),
+            retry_pending=bool(data.get("retry_pending")),
+            postponed_since=(
+                float(data["postponed_since"])
+                if isinstance(data.get("postponed_since"), (int, float))
+                else None
+            ),
         )
 
 
@@ -394,6 +403,33 @@ def clear_outbound_send_error(queue_id: str) -> bool:
     message.send_error = None
     _rewrite_queued_outbound_message(queue_id, message)
     return True
+
+
+def set_outbound_retry_pending(queue_id: str, pending: bool) -> None:
+    """Mark whether the last attempt left this item to be retried (#584)."""
+    message = load_queued_outbound_message(queue_id)
+    if message.retry_pending == pending:
+        return
+    message.retry_pending = pending
+    _rewrite_queued_outbound_message(queue_id, message)
+
+
+def set_outbound_postponed_since(queue_id: str, since: float | None) -> None:
+    """Record when the server started postponing this item (#583)."""
+    message = load_queued_outbound_message(queue_id)
+    if message.postponed_since == since:
+        return
+    message.postponed_since = since
+    _rewrite_queued_outbound_message(queue_id, message)
+
+
+def is_outbound_due_for_retry(message: QueuedOutboundMessage) -> bool:
+    """Return True when a timed retry should attempt this item."""
+    return (
+        message.retry_pending
+        and not is_outbound_parked(message)
+        and is_outbound_ready_to_send(message)
+    )
 
 
 def remember_outbound_mime_identifiers(
