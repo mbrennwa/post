@@ -183,6 +183,7 @@ class DraftDispatchTests(unittest.TestCase):
             ["1"],
             op_type="move_to_trash",
             destination_folder=None,
+            message_rows=None,
         )
         self.assertEqual(result["queued"], True)
 
@@ -201,6 +202,7 @@ class DraftDispatchTests(unittest.TestCase):
             ["1"],
             op_type="archive",
             destination_folder=None,
+            message_rows=None,
         )
 
 
@@ -1192,7 +1194,7 @@ class BulkArchiveHelperRoutingTests(unittest.TestCase):
         get_folder.assert_called_once_with(
             "acct-1", "INBOX", sync=False, full=True
         )
-        archive.assert_called_once_with("acct-1", "INBOX", ["r1", "r2"])
+        archive.assert_called_once_with("acct-1", "INBOX", ["r1", "r2"], message_rows=mock.ANY)
         run_mail.assert_not_called()
         self.assertEqual(result["archived_count"], 2)
 
@@ -1213,7 +1215,7 @@ class BulkArchiveHelperRoutingTests(unittest.TestCase):
         ):
             result = service.archive_read_unflagged_messages("acct-1", "INBOX")
 
-        archive.assert_called_once_with("acct-1", "INBOX", ["r1"])
+        archive.assert_called_once_with("acct-1", "INBOX", ["r1"], message_rows=mock.ANY)
         run_mail.assert_not_called()
         self.assertEqual(result["archived_count"], 1)
 
@@ -1234,7 +1236,7 @@ class BulkArchiveHelperRoutingTests(unittest.TestCase):
         ):
             result = service.archive_all_messages("acct-1", "INBOX")
 
-        archive.assert_called_once_with("acct-1", "INBOX", ["r1", "r2", "u1"])
+        archive.assert_called_once_with("acct-1", "INBOX", ["r1", "r2", "u1"], message_rows=mock.ANY)
         run_mail.assert_not_called()
         self.assertEqual(result["archived_count"], 3)
 
@@ -1294,7 +1296,7 @@ class BulkArchiveHelperRoutingTests(unittest.TestCase):
                 ):
                     result = service.archive_read_messages("acct-1", "INBOX")
 
-                archive.assert_called_once_with("acct-1", "INBOX", ["r2"])
+                archive.assert_called_once_with("acct-1", "INBOX", ["r2"], message_rows=mock.ANY)
                 self.assertEqual(result["archived_count"], 1)
 
 
