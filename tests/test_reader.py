@@ -13,6 +13,7 @@ from post.preferences import (
 )
 from post.reader import build_reader_document
 from post.reader.html import (
+    mark_adaptation_classes,
     resolve_cid_images,
     strip_sender_style_blocks,
     strip_theme_locked_text_colors,
@@ -1409,6 +1410,18 @@ class StripSenderStyleBlocksTests(unittest.TestCase):
         self.assertEqual(out, "<p>Hello</p>")
         self.assertNotIn("<style", out.lower())
         self.assertNotIn("<script", out.lower())
+
+
+class CharacterReferenceTests(unittest.TestCase):
+    def test_rewriters_keep_character_references(self) -> None:
+        text = (
+            "f&uuml;r &#228; &#xf6; a&nbsp;b &amp; &lt;x&gt;\n"
+            "AT&T R&D &unknown; &nbsp c &#228 d &uuml"
+        )
+        for rewrite in (mark_adaptation_classes, strip_theme_locked_text_colors):
+            with self.subTest(rewrite=rewrite.__name__):
+                self.assertIn(f">{text}</p>", rewrite(f"<p>{text}</p>"))
+                self.assertTrue(rewrite(text).endswith(text))
 
 
 if __name__ == "__main__":
