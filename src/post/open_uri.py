@@ -18,6 +18,9 @@ from gi.repository import Gdk, Gio, GLib, Gtk
 
 OnUriError = Callable[[str], None]
 
+# Links often come from mail, so nothing else reaches a desktop handler.
+_ALLOWED_SCHEMES = ("http", "https", "mailto")
+
 
 def _app_launch_context(parent: Gtk.Window) -> Gdk.AppLaunchContext | None:
     display = parent.get_display() or Gdk.Display.get_default()
@@ -46,6 +49,10 @@ def open_uri_externally(
     def report_error(message: str) -> None:
         if on_error is not None:
             on_error(message)
+
+    if (GLib.uri_peek_scheme(uri) or "") not in _ALLOWED_SCHEMES:
+        report_error("Could not open link")
+        return
 
     if hasattr(Gtk, "UriLauncher"):
         launcher = Gtk.UriLauncher.new(uri)

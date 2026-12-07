@@ -48,6 +48,14 @@ log = logging.getLogger(__name__)
 _HANDLER_NAME = "composeChanged"
 _ACTION_HANDLER = "composeAction"
 
+# No scripts and no remote loads from quoted or stored mail.
+_EDITOR_CSP = (
+    "default-src 'none'; "
+    "img-src cid: data: blob:; "
+    "style-src 'unsafe-inline'; "
+    "font-src data:;"
+)
+
 # Same canvases as reader/html._COMPOSE_SHELL_* so #358 quote contrast stays valid.
 _COMPOSE_SHELL_DARK = "#1e1e1e"
 _COMPOSE_SHELL_LIGHT = "#ffffff"
@@ -56,6 +64,7 @@ _EDITOR_DOCUMENT = """<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="__COMPOSE_CSP__">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="__COMPOSE_COLOR_SCHEME__">
 <style>
@@ -106,8 +115,13 @@ __ADAPT_TEXT_CSS__
 </head>
 <body>
 <div id="editor" contenteditable="__COMPOSE_EDIT_MODE__" spellcheck="true">__COMPOSE_BODY__</div>
-<script>
-(function () {
+</body>
+</html>
+"""
+
+# Injected as a user script: markup JavaScript is disabled in the editor so
+# that quoted mail cannot run anything.
+_EDITOR_SCRIPT = """(function () {
   const editor = document.getElementById("editor");
   let savedRange = null;
   let undoStack = [];
@@ -754,9 +768,6 @@ __ADAPT_TEXT_CSS__
     }
   };
 })();
-</script>
-</body>
-</html>
 """
 
 
@@ -778,15 +789,22 @@ def build_editor_document(
             edit_mode = "plaintext-only"
     color_scheme = "dark" if dark else "light"
     canvas = _COMPOSE_SHELL_DARK if dark else _COMPOSE_SHELL_LIGHT
+    # The body goes in last so its text is never taken for a placeholder.
     return (
-        _EDITOR_DOCUMENT.replace("__COMPOSE_BODY__", body)
+        _EDITOR_DOCUMENT.replace("__COMPOSE_CSP__", _EDITOR_CSP)
         .replace("__COMPOSE_EDIT_MODE__", edit_mode)
-        .replace("__COMPOSE_HANDLER__", _HANDLER_NAME)
-        .replace("__COMPOSE_ACTION__", _ACTION_HANDLER)
         .replace("__COMPOSE_COLOR_SCHEME__", color_scheme)
         .replace("__COMPOSE_CANVAS__", canvas)
         .replace("__IMG_FIT_CSS__", IMG_FIT_CSS)
         .replace("__ADAPT_TEXT_CSS__", ADAPT_TEXT_CSS)
+        .replace("__COMPOSE_BODY__", body)
+    )
+
+
+def build_editor_script() -> str:
+    """Post's own editor script, run in every editor document."""
+    return _EDITOR_SCRIPT.replace("__COMPOSE_HANDLER__", _HANDLER_NAME).replace(
+        "__COMPOSE_ACTION__", _ACTION_HANDLER
     )
 
 
@@ -912,6 +930,9 @@ class ComposeBodyEditor(Gtk.Box):
         self._web_view = WebKit.WebView.new()
         settings = self._web_view.get_settings()
         settings.set_enable_javascript(True)
+        # Blocks script elements, event attributes and javascript: URLs from
+        # quoted mail. Post's user script and evaluate_javascript still run.
+        settings.set_enable_javascript_markup(False)
         settings.set_enable_html5_database(False)
         settings.set_enable_html5_local_storage(False)
         settings.set_enable_tabs_to_links(False)
@@ -922,6 +943,15 @@ class ComposeBodyEditor(Gtk.Box):
         self._web_view.set_size_request(1, -1)
 
         manager = self._web_view.get_user_content_manager()
+        manager.add_script(
+            WebKit.UserScript.new(
+                build_editor_script(),
+                WebKit.UserContentInjectedFrames.TOP_FRAME,
+                WebKit.UserScriptInjectionTime.END,
+                None,
+                None,
+            )
+        )
         manager.register_script_message_handler(_HANDLER_NAME, None)
         manager.connect(
             f"script-message-received::{_HANDLER_NAME}",
@@ -1490,10 +1520,12 @@ class ComposeBodyEditor(Gtk.Box):
         except Exception:
             decision.ignore()
             return True
-        # Allow the initial document load; open clicked links like the reader.
+        # Allow only our own document load; open clicked links like the reader.
+        # Anything else, such as a quoted <meta refresh>, is refused.
         if (
             decision_type == WebKit.PolicyDecisionType.NAVIGATION_ACTION
             and nav_type == WebKit.NavigationType.OTHER
+            and uri == "about:blank"
         ):
             return False
         if uri and compose_uri_opens_externally(uri):

@@ -9,6 +9,7 @@ import unittest
 
 from post.compose_editor import (
     build_editor_document,
+    build_editor_script,
     compose_uri_opens_externally,
     editor_html_is_plain_equivalent,
     normalize_compose_link_url,
@@ -17,18 +18,26 @@ from post.compose_editor import (
 from post.mail.compose import html_body_fragment, plain_to_simple_html
 
 
+def _editor_page() -> str:
+    return build_editor_document() + build_editor_script()
+
+
 class BuildEditorDocumentTests(unittest.TestCase):
     def test_escapes_plain_body(self) -> None:
         doc = build_editor_document(body_plain="Hello <script>alert(1)</script> {x}")
         self.assertIn("Hello &lt;script&gt;alert(1)&lt;/script&gt; {x}", doc)
         self.assertIn('contenteditable="plaintext-only"', doc)
-        self.assertIn("window.__postCompose", doc)
+        self.assertNotIn("<script>\n", doc)
         self.assertNotIn("__COMPOSE_BODY__", doc)
-        self.assertNotIn("__COMPOSE_HANDLER__", doc)
-        self.assertNotIn("__COMPOSE_ACTION__", doc)
+        self.assertNotIn("__COMPOSE_CSP__", doc)
         self.assertNotIn("__COMPOSE_COLOR_SCHEME__", doc)
         self.assertNotIn("__COMPOSE_CANVAS__", doc)
         self.assertNotIn("__IMG_FIT_CSS__", doc)
+        script = build_editor_script()
+        self.assertIn("window.__postCompose", script)
+        self.assertNotIn("__COMPOSE_HANDLER__", script)
+        self.assertNotIn("__COMPOSE_ACTION__", script)
+        doc = script
         self.assertIn("increaseQuote", doc)
         self.assertIn("beginLink", doc)
         self.assertIn("KeyK", doc)
@@ -53,14 +62,14 @@ class BuildEditorDocumentTests(unittest.TestCase):
         self.assertIn('contenteditable="true"', doc)
 
     def test_promote_and_demote_helpers_in_document(self) -> None:
-        doc = build_editor_document()
+        doc = _editor_page()
         self.assertIn("promoteToRich", doc)
         self.assertIn("demoteToPlainIfAllowed", doc)
         self.assertIn("hasMeaningfulFormatting", doc)
         self.assertIn('addEventListener("paste"', doc)
 
     def test_body_undo_uses_page_stack(self) -> None:
-        doc = build_editor_document()
+        doc = _editor_page()
         self.assertIn('e.code === "KeyZ"', doc)
         self.assertIn('e.code === "KeyY"', doc)
         self.assertIn("function undoEdit()", doc)
@@ -76,7 +85,7 @@ class BuildEditorDocumentTests(unittest.TestCase):
         self.assertNotIn('exec("redo")', doc)
 
     def test_clipboard_html_requires_explicit_formatted_paste(self) -> None:
-        doc = build_editor_document()
+        doc = _editor_page()
         self.assertIn("pasteWithFormatting: false", doc)
         self.assertIn("window.__postCompose.pasteWithFormatting && pastedHtml", doc)
         self.assertIn('useHtml ? pastedHtml : clip.getData("text/plain")', doc)
@@ -152,7 +161,7 @@ class StoredBodyNeedsRichEditorTests(unittest.TestCase):
         )
 
     def test_paste_captures_raster_images(self) -> None:
-        doc = build_editor_document()
+        doc = _editor_page()
         self.assertIn("clipboardImageFile", doc)
         self.assertIn("image/png", doc)
         self.assertIn("image/webp", doc)
@@ -210,7 +219,7 @@ class EditorHtmlPlainEquivalentTests(unittest.TestCase):
         )
 
     def test_editor_blocks_file_drop_insertion(self) -> None:
-        doc = build_editor_document()
+        doc = _editor_page()
         self.assertIn('addEventListener("drop"', doc)
         self.assertIn("e.preventDefault()", doc)
 
