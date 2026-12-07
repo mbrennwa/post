@@ -1254,7 +1254,38 @@ def _format_start_tag(tag: str, attrs: list[tuple[str, str | None]]) -> str:
     return f"<{tag}{''.join(attr_parts)}>"
 
 
-class _AdaptationClassMarker(HTMLParser):
+class _KeepCharRefs(HTMLParser):
+    """Re-emit character references, which ``convert_charrefs=False`` drops (#598).
+
+    Feed the whole document in one call.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._parts: list[str] = []
+        self._source = ""
+        self._line_offsets = [0]
+
+    def feed(self, data: str) -> None:
+        self._source = data
+        self._line_offsets = [0, *(m.end() for m in re.finditer("\n", data))]
+        super().feed(data)
+
+    def handle_entityref(self, name: str) -> None:
+        self._keep_reference(f"&{name}")
+
+    def handle_charref(self, name: str) -> None:
+        self._keep_reference(f"&#{name}")
+
+    def _keep_reference(self, reference: str) -> None:
+        # The parser does not say whether ";" followed, so look in the source.
+        line, column = self.getpos()
+        end = self._line_offsets[line - 1] + column + len(reference)
+        semicolon = ";" if self._source.startswith(";", end) else ""
+        self._parts.append(reference + semicolon)
+
+
+class _AdaptationClassMarker(_KeepCharRefs):
     """Mark elements using contrast against the effective painted background."""
 
     def __init__(
@@ -1267,7 +1298,7 @@ class _AdaptationClassMarker(HTMLParser):
         inherited_styles: dict[str, str] | None = None,
         prefer_reader_shell: bool = True,
     ) -> None:
-        super().__init__(convert_charrefs=False)
+        super().__init__()
         self._class_styles = class_styles
         self._tag_styles = tag_styles
         self._id_styles = id_styles
@@ -1275,7 +1306,6 @@ class _AdaptationClassMarker(HTMLParser):
         self._shell_background = shell_background
         self._prefer_reader_shell = prefer_reader_shell
         self._stack: list[_CanvasFrame] = []
-        self._parts: list[str] = []
 
     def get_result(self) -> str:
         return "".join(self._parts)
@@ -1546,15 +1576,14 @@ def _remove_style_declaration(
     return updated
 
 
-class _ThemeLockedTextColorStripper(HTMLParser):
+class _ThemeLockedTextColorStripper(_KeepCharRefs):
     """Remove orphan page-color text styles that break light/dark compose."""
 
     def __init__(self) -> None:
-        super().__init__(convert_charrefs=False)
+        super().__init__()
         # True when this open element or an ancestor has a painted background.
         self._painted_stack: list[bool] = []
         self._tag_stack: list[str] = []
-        self._parts: list[str] = []
 
     def get_result(self) -> str:
         return "".join(self._parts)
