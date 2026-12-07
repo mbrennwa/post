@@ -389,11 +389,13 @@ def parse_ics_invite(ics_text: str) -> dict[str, Any] | None:
 
     meeting_url = ""
     if "URL" in props:
-        meeting_url = _unescape_ics_text(props["URL"][1]).strip()
+        candidate = _unescape_ics_text(props["URL"][1]).strip()
+        if _is_web_url(candidate):
+            meeting_url = candidate
     for key in _TEAMS_PROP_KEYS:
         if key in props:
             candidate = _unescape_ics_text(props[key][1]).strip()
-            if candidate:
+            if _is_web_url(candidate):
                 meeting_url = candidate
                 break
     if not meeting_url:
@@ -446,9 +448,13 @@ def parse_ics_invite(ics_text: str) -> dict[str, Any] | None:
     }
 
 
+def _is_web_url(url: str) -> bool:
+    return url.lower().startswith(("https://", "http://"))
+
+
 def _is_meeting_url(url: str) -> bool:
     lower = url.lower()
-    if not lower.startswith(("https://", "http://")):
+    if not _is_web_url(url):
         return False
     return any(marker in lower for marker in _MEETING_HOST_MARKERS)
 
@@ -626,7 +632,7 @@ def invite_join_url(invite: dict[str, Any]) -> str | None:
     Teams/Zoom-style URL found in location/description.
     """
     meeting_url = invite.get("meeting_url")
-    if isinstance(meeting_url, str) and meeting_url.strip():
+    if isinstance(meeting_url, str) and _is_web_url(meeting_url.strip()):
         return meeting_url.strip()
 
     location = invite.get("location")

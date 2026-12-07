@@ -1634,6 +1634,9 @@ class MessageReaderPane(Gtk.Box):
         if navigation is None:
             return False
 
+        request = navigation.get_request()
+        uri = request.get_uri() if request is not None else ""
+
         if decision_type == WebKit.PolicyDecisionType.NAVIGATION_ACTION:
             nav_type = navigation.get_navigation_type()
             if nav_type not in (
@@ -1641,17 +1644,14 @@ class MessageReaderPane(Gtk.Box):
                 WebKit.NavigationType.FORM_SUBMITTED,
                 WebKit.NavigationType.FORM_RESUBMITTED,
             ):
-                return False
+                # Allow only our own load_html. A message must not navigate by
+                # itself, such as with <meta refresh>.
+                if uri == "about:blank":
+                    return False
+                decision.ignore()
+                return True
 
-        request = navigation.get_request()
-        if request is None:
-            return False
-
-        uri = request.get_uri()
-        if not uri or not self._uri_opens_externally(uri):
-            decision.ignore()
-            return True
-
-        self._on_open_uri(uri)
+        if uri and self._uri_opens_externally(uri):
+            self._on_open_uri(uri)
         decision.ignore()
         return True
