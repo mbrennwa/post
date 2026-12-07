@@ -2364,23 +2364,29 @@ def format_attachment_size(size: int | None) -> str:
 
 
 def write_temp_attachment(filename: str, data: bytes) -> str:
-    """Write attachment bytes to a temp file and return its path."""
+    """Write attachment bytes to a private temp file and return its path."""
     import gi
 
     gi.require_version("GLib", "2.0")
     from gi.repository import GLib
 
-    directory = os.path.join(GLib.get_tmp_dir(), "post")
-    os.makedirs(directory, exist_ok=True)
+    # Per user: a shared /tmp directory belongs to whoever creates it first (#596).
+    directory = os.path.join(GLib.get_user_runtime_dir(), "post", "attachments")
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    os.chmod(directory, 0o700)
     basename = os.path.basename(filename.replace("/", "_").replace("\\", "_")) or "attachment"
+    stem, ext = os.path.splitext(basename)
     path = os.path.join(directory, basename)
-    if os.path.exists(path):
-        stem, ext = os.path.splitext(basename)
-        counter = 1
-        while os.path.exists(path):
+    counter = 1
+    while True:
+        try:
+            # O_EXCL never overwrites a file or writes through a symlink.
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            break
+        except FileExistsError:
             path = os.path.join(directory, f"{stem}-{counter}{ext}")
             counter += 1
-    with open(path, "wb") as handle:
+    with os.fdopen(fd, "wb") as handle:
         handle.write(data)
     return path
 
