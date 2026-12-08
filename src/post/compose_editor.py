@@ -322,13 +322,30 @@ _EDITOR_SCRIPT = """(function () {
       lastInputType = "";
     }
   }
+  // Content without Post's own bookkeeping attributes.
+  function contentKey(root) {
+    if (!root) return "";
+    const clone = root.cloneNode(true);
+    clone.querySelectorAll("[data-post-href],[data-post-cid]").forEach(function (el) {
+      el.removeAttribute("data-post-href");
+      el.removeAttribute("data-post-cid");
+    });
+    return clone.innerHTML;
+  }
+  function quoteKey() {
+    return contentKey(editor.querySelector("blockquote.post_quote"));
+  }
+  const loadedContent = contentKey(editor);
+  const loadedQuote = quoteKey();
   function notify() {
     try {
       stampLinks();
       window.webkit.messageHandlers.__COMPOSE_HANDLER__.postMessage({
         plain: editor.innerText,
         html: htmlForHost(),
-        mode: currentMode()
+        mode: currentMode(),
+        modified: contentKey(editor) !== loadedContent,
+        quoteModified: quoteKey() !== loadedQuote
       });
     } catch (e) {}
   }
@@ -916,6 +933,9 @@ class ComposeBodyEditor(Gtk.Box):
         self._cached_html = ""
         self._inline_images: dict[str, tuple[str, bytes]] = {}
         self._edit_mode = "plain"
+        # Whether the user changed the body, or the quoted message in it.
+        self._modified = False
+        self._quote_modified = False
         self._loaded = False
         self._pending_cursor_start = False
         self._pending_scroll_top = False
@@ -1048,6 +1068,10 @@ class ComposeBodyEditor(Gtk.Box):
     def get_html(self) -> str:
         return self._cached_html
 
+    def is_modified(self) -> bool:
+        """True once the body differs from what was put into the editor."""
+        return self._modified
+
     def is_plain_mode(self) -> bool:
         return self._edit_mode == "plain"
 
@@ -1057,6 +1081,7 @@ class ComposeBodyEditor(Gtk.Box):
     def set_plain(self, text: str) -> None:
         """Replace the entire body from plain text (reloads the editor document)."""
         self._edit_mode = "plain"
+        self._modified = self._quote_modified = False
         self._suppress_changed = True
         self._cached_plain = text
         self._cached_html = html.escape(text)
@@ -1065,6 +1090,7 @@ class ComposeBodyEditor(Gtk.Box):
     def set_html_fragment(self, fragment: str) -> None:
         """Replace editor contents with an HTML fragment (not a full document)."""
         self._edit_mode = "rich"
+        self._modified = self._quote_modified = False
         self._suppress_changed = True
         self._cached_html = fragment
         self._load_document(
@@ -1321,7 +1347,8 @@ class ComposeBodyEditor(Gtk.Box):
         if self._edit_mode == "rich":
             fragment = self._cached_html
             rewriter = self._html_for_color_scheme
-            if rewriter is not None:
+            # An edited quote is the user's text: never rebuild it.
+            if rewriter is not None and not self._quote_modified:
                 fragment = rewriter(fragment, dark)
                 self._cached_html = fragment
             self._load_document(
@@ -1476,6 +1503,13 @@ class ComposeBodyEditor(Gtk.Box):
                 plain_v = value.object_get_property("plain")
                 html_v = value.object_get_property("html")
                 mode_v = value.object_get_property("mode")
+                modified_v = value.object_get_property("modified")
+                quote_v = value.object_get_property("quoteModified")
+                # Sticky: a reload (theme switch) resets the page's baseline.
+                if modified_v is not None and modified_v.to_boolean():
+                    self._modified = True
+                if quote_v is not None and quote_v.to_boolean():
+                    self._quote_modified = True
                 if plain_v is not None and plain_v.is_string():
                     self._cached_plain = plain_v.to_string()
                 if html_v is not None and html_v.is_string():

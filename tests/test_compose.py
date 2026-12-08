@@ -519,6 +519,7 @@ class BuildPlainMimeMessageTests(unittest.TestCase):
                     _mode=mode, _draft_body_plain_snapshot=plain, _draft_body_html=fragment
                 )
                 window._body_view.is_plain_mode.return_value = False
+                window._body_view.is_modified.return_value = False
                 # Distinct editor DOM proves the unchanged draft uses stored HTML.
                 window._body_view.get_html.return_value = (
                     fragment if mode == "new" else "<p>stored separately</p>"
@@ -1829,7 +1830,6 @@ class HtmlForwardReplyTests(unittest.TestCase):
             "<html><head><style>body{background:#000000;color:#ffffff}</style></head>"
             "<body><p>Der Morgen</p></body></html>"
         )
-        quoted_plain = quote_plain_reply(original, "Der Morgen")
         editor = (
             "<div>My reply</div>"
             + quote_html_reply(
@@ -1839,9 +1839,7 @@ class HtmlForwardReplyTests(unittest.TestCase):
         reflowed = reflow_editor_html_quote_for_shell(
             editor,
             mode="reply",
-            reply_to=original,
             quoted_html_source=source,
-            quoted_plain_expected=quoted_plain,
             dark=False,
             message_appearance="adapt_text",
         )

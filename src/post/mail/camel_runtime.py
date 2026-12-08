@@ -641,16 +641,20 @@ class AccountCamelRuntime:
             if self._proc is None or self._proc.stdin is None or not self._alive:
                 raise CamelHelperError(f"camel helper not running for {self.account_uid}")
             self._pending[req_id] = pending
-            write_message(
-                self._proc.stdin,
-                {
-                    "type": "call",
-                    "id": req_id,
-                    "method": method,
-                    "args": args,
-                    "kwargs": kwargs,
-                },
-            )
+            try:
+                write_message(
+                    self._proc.stdin,
+                    {
+                        "type": "call",
+                        "id": req_id,
+                        "method": method,
+                        "args": args,
+                        "kwargs": kwargs,
+                    },
+                )
+            except ValueError:
+                self._pending.pop(req_id, None)
+                raise
         finished = event.wait(timeout=None if timeout is None else max(0.1, timeout))
         if not finished:
             log.warning(

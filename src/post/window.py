@@ -1221,6 +1221,9 @@ class MainWindow(Adw.ApplicationWindow):
         if self._shutdown_in_progress:
             return True
 
+        if self._confirm_unsaved_compose():
+            return True
+
         if self._mail.outbound_sends_pending():
             self._set_status(
                 "Sending message… Post will close when sending finishes."
@@ -1273,6 +1276,30 @@ class MainWindow(Adw.ApplicationWindow):
 
         GLib.idle_add(self._destroy_after_close_cleanup)
         return True
+
+    @staticmethod
+    def _track_window(windows: list, window: Gtk.Window) -> None:
+        """Keep *window* in *windows* until it is closed."""
+
+        def forget(closed: Gtk.Window) -> None:
+            if closed in windows:
+                windows.remove(closed)
+
+        windows.append(window)
+        # Not "destroy": that waits for the last reference, which the list holds.
+        window.connect("unrealize", forget)
+
+    def _confirm_unsaved_compose(self) -> bool:
+        """Ask about the next unsaved compose window; True if one was found."""
+        for window in list(self._compose_windows):
+            if window.has_unsaved_changes():
+                window.close_for_quit(self._resume_close)
+                return True
+        return False
+
+    def _resume_close(self) -> None:
+        # Returns None, so GLib.idle_add runs it only once.
+        self._on_close_request()
 
     def _abort_inflight_search(self) -> None:
         if self._is_closing:
@@ -1327,7 +1354,7 @@ class MainWindow(Adw.ApplicationWindow):
             return
         self._close_skip_delayed_prompt = True
         if response == "leave":
-            GLib.idle_add(self._on_close_request)
+            GLib.idle_add(self._resume_close)
             return
         if response == "send":
             self._send_delay_scheduler.cancel_all()
@@ -1386,7 +1413,9 @@ class MainWindow(Adw.ApplicationWindow):
             self._close_skip_delayed_prompt = False
             return
         if response == "quit":
-            GLib.idle_add(self._destroy_after_close_cleanup)
+            # A compose window may have been edited while the dialog was up.
+            if not self._confirm_unsaved_compose():
+                GLib.idle_add(self._destroy_after_close_cleanup)
             return
         if response == "review":
             self._close_skip_delayed_prompt = False
@@ -2946,13 +2975,7 @@ class MainWindow(Adw.ApplicationWindow):
             outbox_queue_id=outbox_queue_id,
             mailto=mailto,
         )
-        self._compose_windows.append(window)
-        window.connect(
-            "destroy",
-            lambda *_args, w=window: self._compose_windows.remove(w)
-            if w in self._compose_windows
-            else None,
-        )
+        self._track_window(self._compose_windows, window)
         window.present()
 
     def _on_draft_save_started(
@@ -9524,13 +9547,7 @@ class MainWindow(Adw.ApplicationWindow):
             get_message_flags=self._message_flags_for_uid,
             viewing_drafts=viewing_drafts,
         )
-        self._reader_windows.append(window)
-        window.connect(
-            "destroy",
-            lambda *_args, w=window: self._reader_windows.remove(w)
-            if w in self._reader_windows
-            else None,
-        )
+        self._track_window(self._reader_windows, window)
         window.present()
 
     def _on_reader_window_compose(

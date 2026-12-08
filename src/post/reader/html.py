@@ -1201,7 +1201,7 @@ def _normalize_bracketed_literals(body_html: str) -> str:
     )
 
 
-def _embed_bracketed_span_literals(body_html: str) -> str:
+def embed_bracketed_span_literals(body_html: str) -> str:
     """Insert visible ``<``/``>`` around normalized bracket spans for WebKit."""
     return _BRACKETED_SPAN.sub(
         lambda match: (
@@ -1984,7 +1984,7 @@ def build_reader_document(
             content = adapt_html_for_shell(
                 content, shell_background=shell_background
             )
-        content = _embed_bracketed_span_literals(content)
+        content = embed_bracketed_span_literals(content)
     elif body_plain:
         content = f'<pre class="plain-body">{linkify_plain_text(body_plain)}</pre>'
     else:

@@ -22,6 +22,7 @@ from gi.repository import Gio
 from post.preferences import MESSAGE_APPEARANCE_ADAPT_TEXT, MessageAppearance
 from post.reader.html import (
     adapt_html_for_shell,
+    embed_bracketed_span_literals,
     strip_outbound_shell_text_colors,
     strip_sender_style_blocks,
     strip_theme_locked_text_colors,
@@ -302,7 +303,10 @@ def _quoted_html_content(
             strip_sender_style_blocks(_strip_html_document_wrappers(body_html))
         )
     shell = "#1e1e1e" if shell_dark else "#ffffff"
-    return adapt_html_for_shell(body_html, shell_background=shell)
+    # As in the reader: without this, "<file.pdf>" loses its brackets.
+    return embed_bracketed_span_literals(
+        adapt_html_for_shell(body_html, shell_background=shell)
+    )
 
 
 def quote_html_forward(
@@ -382,45 +386,27 @@ def reflow_editor_html_quote_for_shell(
     editor_html: str,
     *,
     mode: str,
-    reply_to: dict[str, Any] | None,
     quoted_html_source: str | None,
-    quoted_plain_expected: str,
     dark: bool,
     message_appearance: MessageAppearance | None,
 ) -> str:
     """Rebuild an Adapt-text quote for a new light/dark shell.
 
-    Keeps user HTML above the quote intro. Quote edits are replaced from the
-    original MIME so the shell matches the reading pane.
+    Only the quote block is replaced, so text above and below it is kept.
+    The editor does not call this once the quote itself has been edited.
     """
     if message_appearance != MESSAGE_APPEARANCE_ADAPT_TEXT:
         return editor_html
-    if mode not in ("reply", "reply-all", "forward"):
+    if mode not in ("reply", "reply-all", "forward") or not quoted_html_source:
         return editor_html
-    if not quoted_html_source or reply_to is None:
+    region = _post_quote_region(editor_html)
+    if region is None:
         return editor_html
-    first_line = quoted_plain_expected.lstrip("\n").split("\n", 1)[0]
-    if not first_line:
-        return editor_html
-    marker = html.escape(first_line)
-    idx = editor_html.find(marker)
-    if idx < 0:
-        return editor_html
-    if mode == "forward":
-        quoted = quote_html_forward(
-            reply_to,
-            quoted_html_source,
-            adapt_shell=True,
-            shell_dark=dark,
-        )
-    else:
-        quoted = quote_html_reply(
-            reply_to,
-            quoted_html_source,
-            adapt_shell=True,
-            shell_dark=dark,
-        )
-    return f"{editor_html[:idx]}{quoted}"
+    start, end = region
+    quote = _post_quote_blockquote(
+        _quoted_html_content(quoted_html_source, adapt_shell=True, shell_dark=dark)
+    )
+    return f"{editor_html[:start]}{quote}{editor_html[end:]}"
 
 
 def restore_stamped_link_hrefs(fragment: str) -> str:
