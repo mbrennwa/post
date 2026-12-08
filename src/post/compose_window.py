@@ -219,6 +219,8 @@ def run_outbound_send(
     on_draft_saved: OnDraftSaved | None,
     on_delayed_send: Callable[[str, float], None] | None = None,
     request: OutboundSendRequest,
+    on_persisted: Callable[[], None] | None = None,
+    on_failed: Callable[[str], None] | None = None,
 ) -> None:
     """Persist to outbox and send on the mail I/O thread; never block the UI thread."""
 
@@ -232,6 +234,8 @@ def run_outbound_send(
         on_draft_saved=on_draft_saved,
         on_delayed_send=on_delayed_send,
         request=request,
+        on_persisted=on_persisted,
+        on_failed=on_failed,
     )
 
 
@@ -244,7 +248,15 @@ def _run_outbound_send_worker(
     on_draft_saved: OnDraftSaved | None,
     on_delayed_send: Callable[[str, float], None] | None,
     request: OutboundSendRequest,
+    on_persisted: Callable[[], None] | None = None,
+    on_failed: Callable[[str], None] | None = None,
 ) -> None:
+    def not_saved(message: str) -> None:
+        if on_failed is not None:
+            GLib.idle_add(on_failed, message)
+        elif parent is not None:
+            GLib.idle_add(_show_send_error_toast, parent, message)
+
     queue_id = request.queue_id or new_outbound_queue_id()
     draft_left = False
     mail.begin_outbound_send()
@@ -283,22 +295,14 @@ def _run_outbound_send_worker(
             )
         except ValueError as exc:
             log.warning("Outbound compose validation failed: %s", exc)
-            if parent is not None:
-                GLib.idle_add(
-                    _show_send_error_toast,
-                    parent,
-                    user_send_error_message(exc),
-                )
+            not_saved(user_send_error_message(exc))
             return
-        except OSError as exc:
+        except Exception as exc:
             log.error("Could not persist outbound message to outbox: %s", exc)
-            if parent is not None:
-                GLib.idle_add(
-                    _show_send_error_toast,
-                    parent,
-                    f"Could not save message for sending: {exc}",
-                )
+            not_saved(f"Could not save message for sending: {exc}")
             return
+        if on_persisted is not None:
+            GLib.idle_add(on_persisted)
 
         # The message is in Outbox now, so it leaves Drafts (#575).
         draft_left = _record_sent_draft(request)
@@ -593,6 +597,11 @@ class ComposeWindow(Adw.Window):
         self._unsaved_dialog: Adw.AlertDialog | None = None
         self._missing_attachment_dialog: Adw.AlertDialog | None = None
         self._user_edited = False
+        # Counts edits, so a save does not mark later typing as saved.
+        self._edit_serial = 0
+        self._saving_edit_serial = 0
+        self._sending = False
+        self._after_close: Callable[[], None] | None = None
         self._force_close = False
         self._tracking_edits = False
         self._tracked_signature: str | None = None
@@ -781,12 +790,7 @@ class ComposeWindow(Adw.Window):
         self.connect("close-request", self._on_close_request)
         self.connect("destroy", self._teardown_address_completions)
         GLib.idle_add(self._set_initial_focus)
-        if self._mode in ("draft", "send-again") and not (
-            self._mode == "draft" and is_queued_draft_id(self._draft_message_uid)
-        ):
-            GLib.idle_add(self._begin_load_draft_attachments)
-        elif self._mode == "forward":
-            GLib.idle_add(self._begin_load_forward_attachments)
+        GLib.idle_add(self._begin_load_source_attachments)
 
     def _setup_file_drop_target(self, widget: Gtk.Widget, *, on_text: bool) -> None:
         drop_target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
@@ -902,19 +906,40 @@ class ComposeWindow(Adw.Window):
         )
 
     def _forward_attachments_can_retry(self) -> bool:
+        _meta, folder_name, message_uid = self._source_attachments()
         return (
             self._forward_attachments_error is not None
             and not self._forward_attachments_pending
-            and bool(self._source_folder_name)
-            and bool(self._source_message_uid)
+            and bool(folder_name)
+            and bool(message_uid)
         )
 
+    def _source_attachments(self) -> tuple[list, str | None, str | None]:
+        """Attachments still to be fetched, and the message that holds them."""
+        if self._mode == "forward" and self._reply_to is not None:
+            message = self._reply_to
+            folder, uid = self._source_folder_name, self._source_message_uid
+        elif (
+            self._mode in ("draft", "send-again")
+            and self._draft_message is not None
+            # A queued draft's attachments are read from disk on opening.
+            and not (
+                self._mode == "draft"
+                and is_queued_draft_id(self._draft_message_uid)
+            )
+        ):
+            message = self._draft_message
+            folder, uid = self._draft_folder_name, self._draft_message_uid
+        else:
+            return [], None, None
+        return message.get("attachments") or [], folder, uid
+
     def _arm_forward_attachment_gate(self) -> None:
-        if self._mode != "forward" or self._reply_to is None:
+        """Block Send and Save until forwarded or draft attachments are here."""
+        attachments_meta, folder_name, message_uid = self._source_attachments()
+        if not attachments_meta:
             return
-        if not (self._reply_to.get("attachments") or []):
-            return
-        if not self._source_folder_name or not self._source_message_uid:
+        if not folder_name or not message_uid:
             self._forward_attachments_error = _FORWARD_ATTACHMENTS_MISSING_SOURCE
         else:
             self._forward_attachments_pending = True
@@ -1008,56 +1033,50 @@ class ComposeWindow(Adw.Window):
         self._mark_user_edited()
         self._refresh_attachments_ui()
 
+    def _begin_load_source_attachments(self) -> bool:
+        if self._mode == "forward":
+            return self._begin_load_forward_attachments()
+        return self._begin_load_draft_attachments()
+
     def _begin_load_draft_attachments(self) -> bool:
-        if self._mode not in ("draft", "send-again") or self._draft_message is None:
-            return False
-        attachments_meta = self._draft_message.get("attachments") or []
-        if not attachments_meta:
-            return False
-        folder_name = self._draft_folder_name
-        message_uid = self._draft_message_uid
-        if not folder_name or not message_uid:
+        attachments_meta, folder_name, message_uid = self._source_attachments()
+        if not attachments_meta or not folder_name or not message_uid:
             return False
 
         account_uid = self._account.uid
+        expected = len(attachments_meta)
 
         def worker() -> None:
             loaded: list[ComposeAttachment] = []
-            error: Exception | None = None
-            for meta in attachments_meta:
-                attachment_index = meta.get("index")
-                if attachment_index is None:
-                    continue
-                try:
+            error_message: str | None = None
+            try:
+                for meta in attachments_meta:
                     filename, data = self._mail.read_attachment_data(
                         account_uid,
                         folder_name,
                         message_uid,
-                        int(attachment_index),
+                        int(meta["index"]),
                     )
-                except Exception as exc:
-                    log_mail_error(
-                        log,
-                        f"Could not load draft attachment {attachment_index}",
-                        exc,
+                    mime_type = str(
+                        meta.get("mime_type")
+                        or guess_attachment_mime_type(filename, data)
                     )
-                    error = exc
-                    break
-                mime_type = str(
-                    meta.get("mime_type")
-                    or guess_attachment_mime_type(filename, data)
-                )
-                loaded.append(
-                    ComposeAttachment(
-                        filename=filename,
-                        mime_type=mime_type,
-                        data=data,
+                    loaded.append(
+                        ComposeAttachment(
+                            filename=filename,
+                            mime_type=mime_type,
+                            data=data,
+                        )
                     )
-                )
-            if error is not None:
-                message = format_attachment_error(error)
-                GLib.idle_add(lambda: show_error_toast(self, message))
-            GLib.idle_add(self._on_draft_attachments_loaded, loaded)
+            except Exception as exc:
+                log_mail_error(log, "Could not load draft attachments", exc)
+                error_message = format_attachment_error(exc)
+            GLib.idle_add(
+                self._on_forward_attachments_loaded,
+                loaded,
+                error_message,
+                expected,
+            )
 
         self._mail.submit_interactive("load_draft_attachments", worker)
         return False
@@ -1106,7 +1125,7 @@ class ComposeWindow(Adw.Window):
         self._refresh_attachments_ui()
         self._update_send_enabled()
         self._update_save_draft_enabled()
-        self._begin_load_forward_attachments()
+        self._begin_load_source_attachments()
 
     def _on_forward_attachments_loaded(
         self,
@@ -1114,7 +1133,7 @@ class ComposeWindow(Adw.Window):
         error_message: str | None,
         expected: int,
     ) -> bool:
-        if self._mode != "forward":
+        if self._mode not in ("forward", "draft", "send-again"):
             return False
         if error_message or len(loaded) < expected:
             if not error_message:
@@ -1132,14 +1151,6 @@ class ComposeWindow(Adw.Window):
         self._refresh_attachments_ui()
         self._update_send_enabled()
         self._update_save_draft_enabled()
-        return False
-
-    def _on_draft_attachments_loaded(
-        self, attachments: list[ComposeAttachment]
-    ) -> bool:
-        if attachments:
-            self._attachments = attachments
-            self._refresh_attachments_ui()
         return False
 
     def _set_initial_focus(self) -> bool:
@@ -1448,9 +1459,7 @@ class ComposeWindow(Adw.Window):
         return reflow_editor_html_quote_for_shell(
             editor_html,
             mode=self._mode,
-            reply_to=self._reply_to,
             quoted_html_source=self._quoted_html_source,
-            quoted_plain_expected=self._quoted_plain_expected,
             dark=dark,
             message_appearance=get_message_appearance(),
         )
@@ -1613,6 +1622,7 @@ class ComposeWindow(Adw.Window):
     def _mark_user_edited(self, *_args) -> None:
         if self._tracking_edits:
             self._user_edited = True
+            self._edit_serial += 1
             self._update_save_draft_enabled()
 
     def _on_form_field_changed(self, *_args) -> None:
@@ -1705,6 +1715,19 @@ class ComposeWindow(Adw.Window):
             self._subject_hint_text(self._subject_entry.get_text()),
             default_placeholder=_SUBJECT_PLACEHOLDER,
         )
+        self._update_recipient_toggles()
+
+    def _update_recipient_toggles(self) -> None:
+        """A filled Cc or Bcc stays visible, so nobody is mailed unseen."""
+        for name, row, entry, button in (
+            ("Cc", self._cc_row, self._cc_entry, self._cc_toggle_btn),
+            ("Bcc", self._bcc_row, self._bcc_entry, self._bcc_toggle_btn),
+        ):
+            filled = row.get_visible() and bool(entry.get_text().strip())
+            button.set_sensitive(not filled)
+            button.set_tooltip_text(
+                f"Clear the {name} field to hide it" if filled else None
+            )
 
     def _validate_send_fields(self) -> bool:
         if not self._selected_account().can_send:
@@ -2001,6 +2024,8 @@ class ComposeWindow(Adw.Window):
 
     def _on_toggle_cc(self, button: Gtk.Button) -> None:
         reveal = not self._cc_row.get_visible()
+        if not reveal and self._cc_entry.get_text().strip():
+            return
         self._cc_row.set_visible(reveal)
         self._cc_entry.set_can_focus(reveal)
         button.set_label("Hide Cc" if reveal else "Cc")
@@ -2010,6 +2035,8 @@ class ComposeWindow(Adw.Window):
 
     def _on_toggle_bcc(self, button: Gtk.Button) -> None:
         reveal = not self._bcc_row.get_visible()
+        if not reveal and self._bcc_entry.get_text().strip():
+            return
         self._bcc_row.set_visible(reveal)
         self._bcc_entry.set_can_focus(reveal)
         button.set_label("Hide Bcc" if reveal else "Bcc")
@@ -2017,8 +2044,20 @@ class ComposeWindow(Adw.Window):
         if reveal:
             self._bcc_entry.grab_focus()
 
-    def is_dirty(self) -> bool:
-        return self._user_edited
+    def has_unsaved_changes(self) -> bool:
+        return not self._sending and (self._user_edited or self._saving_draft)
+
+    def close_for_quit(self, on_closed: Callable[[], None]) -> None:
+        """Ask about unsaved changes; call *on_closed* only if the window closes."""
+        self._after_close = on_closed
+        self.present()
+        if self._saving_draft:
+            self._close_when_saved = True
+            show_toast(self, "Saving draft…")
+            return
+        # Not self.close(): that would only dismiss a dialog that is open.
+        if not self._on_close_request():
+            self._dismiss()
 
     def force_close(self) -> None:
         """Close immediately, e.g. when the application is quitting."""
@@ -2030,6 +2069,9 @@ class ComposeWindow(Adw.Window):
         """Close the compose window without re-entering close-request."""
         self._cancel_draft_save()
         self.destroy()
+        on_closed, self._after_close = self._after_close, None
+        if on_closed is not None:
+            GLib.idle_add(on_closed)
 
     def _cancel_draft_save(self) -> None:
         cancellable = self._draft_save_cancellable
@@ -2118,6 +2160,8 @@ class ComposeWindow(Adw.Window):
             self._dismiss()
         elif response == "save":
             self._begin_save_draft(close_when_done=True)
+        else:
+            self._after_close = None
 
     def _on_save_draft_clicked(self, *_args) -> None:
         self._begin_save_draft(close_when_done=False)
@@ -2178,8 +2222,8 @@ class ComposeWindow(Adw.Window):
                 body_plain == self._draft_body_plain_snapshot
                 and self._draft_body_html
                 and not is_plain_wrapper_html(self._draft_body_html, body_plain)
-                and html_image_count(editor_html)
-                <= html_image_count(self._draft_body_html)
+                # A link target or bold leaves the plain text unchanged.
+                and not self._body_view.is_modified()
             ):
                 return self._draft_body_html
             return prepared or None
@@ -2293,7 +2337,12 @@ class ComposeWindow(Adw.Window):
         )
 
     def _begin_save_draft(self, *, close_when_done: bool) -> None:
-        if self._saving_draft or self._forward_attachments_block_actions():
+        if self._saving_draft:
+            return
+        if self._forward_attachments_block_actions():
+            if close_when_done:
+                self._after_close = None
+                self._show_error("Draft not saved: attachments are not loaded")
             return
 
         try:
@@ -2310,6 +2359,7 @@ class ComposeWindow(Adw.Window):
         except ValueError as exc:
             self._show_error(str(exc))
             self._close_when_saved = False
+            self._after_close = None
             return
 
         account = self._selected_account()
@@ -2320,6 +2370,7 @@ class ComposeWindow(Adw.Window):
         cancellable = Gio.Cancellable()
         self._draft_save_cancellable = cancellable
         self._saving_draft = True
+        self._saving_edit_serial = self._edit_serial
         self._set_compose_actions_sensitive(False)
         self._set_status("Saving draft…")
         self._pending_draft_body = body
@@ -2446,6 +2497,7 @@ class ComposeWindow(Adw.Window):
         close_when_done = self._close_when_saved
         self._close_when_saved = False
         if error is not None:
+            self._after_close = None
             self._set_status("Could not save draft")
             self._show_error(str(error))
             return False
@@ -2454,10 +2506,13 @@ class ComposeWindow(Adw.Window):
         previous = self._owned_draft
         account_uid = self._saving_account_uid or self._selected_account().uid
         folder_name, message_uid = result
-        self._owned_draft = OwnedDraft(account_uid, folder_name, message_uid)
+        # No ID means the server did not name the new copy; own nothing then.
+        self._owned_draft = (
+            OwnedDraft(account_uid, folder_name, message_uid) if message_uid else None
+        )
         moved = previous is not None and previous.account_uid != account_uid
         previous_uid = None if previous is None or moved else previous.uid
-        self._user_edited = False
+        self._user_edited = self._edit_serial != self._saving_edit_serial
         self._draft_body_plain_snapshot = self._pending_draft_body
         self._draft_body_html = self._pending_draft_body_html
         self._update_save_draft_enabled()
@@ -2480,11 +2535,15 @@ class ComposeWindow(Adw.Window):
                         previous.account_uid, previous.folder, previous.uid
                     )
                 )
+            if not message_uid and previous_uid:
+                self._on_draft_saved(
+                    _draft_removed_notification(account_uid, folder_name, previous_uid)
+                )
             self._on_draft_saved(
                 SavedDraftNotification(
                     account_uid=account.uid,
                     folder_name=folder_name,
-                    uid=message_uid,
+                    uid=message_uid or None,
                     previous_uid=previous_uid,
                     subject=self._subject_entry.get_text().strip() or "(no subject)",
                     to=self._to_entry.get_text().strip(),
@@ -2494,7 +2553,11 @@ class ComposeWindow(Adw.Window):
                 )
             )
         if close_when_done:
-            self._dismiss()
+            if self._user_edited:
+                # Typed while saving: save that too before closing.
+                self._begin_save_draft(close_when_done=True)
+            else:
+                self._dismiss()
         return False
 
     def _on_send_clicked(self, *_args) -> None:
@@ -2686,7 +2749,11 @@ class ComposeWindow(Adw.Window):
         )
 
         self._set_status("Sending message…")
-        self._dismiss()
+        # Hidden, not closed, until the message is safely in Outbox. Counted
+        # as a send in progress so that quitting waits for it.
+        self._sending = True
+        self._mail.begin_outbound_send()
+        self.set_visible(False)
         run_outbound_send(
             mail=self._mail,
             parent=parent,
@@ -2695,7 +2762,22 @@ class ComposeWindow(Adw.Window):
             on_draft_saved=self._on_draft_saved,
             on_delayed_send=self._on_delayed_send,
             request=request,
+            on_persisted=self._on_send_persisted,
+            on_failed=self._on_send_not_saved,
         )
+
+    def _on_send_persisted(self) -> None:
+        self._dismiss()
+        self._mail.end_outbound_send()
+
+    def _on_send_not_saved(self, message: str) -> None:
+        self._sending = False
+        self._user_edited = True
+        self._update_save_draft_enabled()
+        self.present()
+        self._show_error(message)
+        # Last, so a waiting quit finds this window and asks about it.
+        self._mail.end_outbound_send()
 
     def _show_error(self, message: str) -> None:
         show_error_toast(self, message)

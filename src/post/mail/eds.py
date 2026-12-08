@@ -5711,6 +5711,7 @@ class MailService:
             raise RuntimeError(f"Drafts folder {folder_name!r} is not available")
 
         info = self._draft_message_info()
+        uids_before = set(folder_get_uids(folder) or ())
         try:
             result = folder.append_message_sync(message, info, cancellable)
             if isinstance(result, tuple):
@@ -5732,10 +5733,9 @@ class MailService:
 
         if appended_uid:
             return str(appended_uid)
-        uids = folder_get_uids(folder)
-        if uids:
-            return str(uids[-1])
-        return None
+        # Never guess: a wrong ID deletes another draft on the next save.
+        added = [u for u in folder_get_uids(folder) or () if u not in uids_before]
+        return str(added[0]) if len(added) == 1 else None
 
     def _queue_draft_unlocked(
         self,
@@ -6084,12 +6084,8 @@ class MailService:
                     account_uid, folder_name, replaced_uid
                 )
 
-            if not appended_uid:
-                # The upload worked, so a queued draft must not be sent again.
-                if self._flushing_draft_queue:
-                    return folder_name, ""
-                raise RuntimeError("Draft was saved but its UID could not be determined")
-            return folder_name, appended_uid
+            # The upload worked even without an ID, so it is not an error.
+            return folder_name, appended_uid or ""
         except GLib.Error as exc:
             if self._flushing_draft_queue:
                 raise

@@ -13,6 +13,8 @@ from typing import Any, BinaryIO
 
 _HEADER = struct.Struct("!I")
 _BYTES_KEY = "__post_bytes_b64__"
+# Attachments travel base64-encoded inside a frame.
+MAX_FRAME_BYTES = 512 * 1024 * 1024
 
 
 def _encode_obj(obj: Any) -> Any:
@@ -42,6 +44,9 @@ _write_lock = threading.Lock()
 
 def write_message(stream: BinaryIO, payload: dict[str, Any]) -> None:
     raw = json.dumps(_encode_obj(payload), separators=(",", ":")).encode("utf-8")
+    # Refused before writing: the reader would drop the connection.
+    if len(raw) > MAX_FRAME_BYTES:
+        raise ValueError("Message is too large (attachments exceed the limit)")
     # A helper writes results from its main thread and progress events from
     # the call's worker thread; header and body must stay one frame (#537).
     with _write_lock:
@@ -77,7 +82,7 @@ def read_message(stream: BinaryIO) -> dict[str, Any] | None:
     if header is None:
         return None
     (length,) = _HEADER.unpack(header)
-    if length <= 0 or length > 64 * 1024 * 1024:
+    if length <= 0 or length > MAX_FRAME_BYTES:
         raise ValueError(f"invalid IPC frame length {length}")
     raw = _read_exact(stream, length)
     if raw is None:

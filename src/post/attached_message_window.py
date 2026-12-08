@@ -75,7 +75,8 @@ def present_attached_message(
         on_status=on_status,
     )
     _open_windows[key] = window
-    window.connect("destroy", lambda *_args: _open_windows.pop(key, None))
+    # Not "destroy": that waits for the last reference, which the dict holds.
+    window.connect("unrealize", lambda *_args: _open_windows.pop(key, None))
     window.present()
     return window
 

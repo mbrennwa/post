@@ -549,7 +549,12 @@ def main(argv: list[str] | None = None) -> int:
             payload = _error_payload(
                 req_id, box.get("exc") or RuntimeError("helper call failed")
             )
-        write_message(stdout, attach_ipc_goa_ensure(payload, mail))
+        try:
+            write_message(stdout, attach_ipc_goa_ensure(payload, mail))
+        except ValueError as exc:
+            # Too large for one frame: report it instead of exiting.
+            error = _error_payload(req_id, exc)
+            write_message(stdout, attach_ipc_goa_ensure(error, mail))
 
 
 if __name__ == "__main__":
