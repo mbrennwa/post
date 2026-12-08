@@ -78,9 +78,6 @@ WHEELS=/usr/lib/post/wheels
 rm -rf "$VENV"
 python3 -m venv --system-site-packages "$VENV"
 
-"$VENV/bin/python" -m ensurepip --upgrade >/dev/null 2>&1 || true
-"$VENV/bin/python" -m pip install --upgrade pip >/dev/null 2>&1 || true
-
 "$VENV/bin/python" -m pip install \
   --no-index \
   --find-links "$WHEELS" \
@@ -117,8 +114,12 @@ fi
 /usr/share/icons/hicolor/scalable/apps/io.github.mbrennwa.Post.svg
 
 %changelog
-* Mon Aug 17 2026 Matthias Brennwald <mbrennwa@gmail.com> - 1.0.0a2-1
-- Bump to 1.0.0a2 for post-alpha-1 WIP.
+* Tue Dec 08 2026 Matthias Brennwald <mbrennwa@gmail.com> - 1.0.0a2-1
+- Second public alpha.
+- Security: hostile mail can no longer run script in the composer, contact or
+  load the sender's server, or open unusual link schemes.
+- Security: sent and saved mail no longer carries active markup.
+- Security: installing the package no longer downloads from the network.
 
 * Mon Aug 17 2026 Matthias Brennwald <mbrennwa@gmail.com> - 1.0.0a1-1
 - Bump to 1.0.0a1 (public alpha).
