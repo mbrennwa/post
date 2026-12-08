@@ -29,7 +29,12 @@ from post.mail.compose import (
     normalize_inline_image_mime,
     parse_inline_image_data_url,
 )
-from post.reader.html import ADAPT_TEXT_CSS, IMG_FIT_CSS, resolve_cid_images
+from post.reader.html import (
+    ADAPT_TEXT_CSS,
+    IMG_FIT_CSS,
+    neutralize_link_elements,
+    resolve_cid_images,
+)
 from post.reader.pane import (
     apply_reader_link_hover,
     pointer_coords_in_widget,
@@ -797,7 +802,7 @@ def build_editor_document(
 ) -> str:
     """Build the trusted contenteditable shell document."""
     if body_html is not None:
-        body = body_html
+        body = neutralize_link_elements(body_html)
         if edit_mode is None:
             edit_mode = "true"
     else:

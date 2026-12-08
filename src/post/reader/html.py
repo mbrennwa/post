@@ -1534,6 +1534,19 @@ class _AdaptationClassMarker(_KeepCharRefs):
         self._parts.append(f"<?{data}>")
 
 
+_LINK_TAG_OPEN = re.compile(r"<link(?=[\s/>])", re.IGNORECASE)
+
+
+def neutralize_link_elements(body_html: str) -> str:
+    """Disarm ``<link>`` in mail HTML before a web view parses it.
+
+    ``rel=preconnect`` contacts the server even when the CSP blocks every load.
+    Only the tag name is replaced, so attribute syntax cannot evade this.
+    ``<wbr>`` is also a void element and does nothing with the attributes.
+    """
+    return _LINK_TAG_OPEN.sub("<wbr", body_html)
+
+
 def strip_sender_style_blocks(body_html: str) -> str:
     """Remove sender ``<style>`` and ``<script>`` blocks from HTML.
 
@@ -1984,7 +1997,7 @@ def build_reader_document(
             content = adapt_html_for_shell(
                 content, shell_background=shell_background
             )
-        content = embed_bracketed_span_literals(content)
+        content = neutralize_link_elements(embed_bracketed_span_literals(content))
     elif body_plain:
         content = f'<pre class="plain-body">{linkify_plain_text(body_plain)}</pre>'
     else:

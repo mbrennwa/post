@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import http.server
+import json
 import os
 import threading
 import time
@@ -41,6 +42,14 @@ class _RecordingHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class _RecordingServer(http.server.ThreadingHTTPServer):
+    """Also counts bare connections, which send no request."""
+
+    def process_request(self, request, client_address) -> None:
+        self.connections += 1
+        super().process_request(request, client_address)
+
+
 def _pump(seconds: float, until=None) -> None:
     context = GLib.MainContext.default()
     deadline = time.monotonic() + seconds
@@ -58,10 +67,9 @@ class HostileMailWebViewTests(unittest.TestCase):
             Gtk.init()
 
     def setUp(self) -> None:
-        self.server = http.server.ThreadingHTTPServer(
-            ("127.0.0.1", 0), _RecordingHandler
-        )
+        self.server = _RecordingServer(("127.0.0.1", 0), _RecordingHandler)
         self.server.hits = []
+        self.server.connections = 0
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
 
@@ -73,6 +81,8 @@ class HostileMailWebViewTests(unittest.TestCase):
         beacon = f"new Image().src='{self.base}/script'"
         return (
             "<p>Hello</p>"
+            f'<link rel="preconnect" href="{self.base}">'
+            f'<LINK/title=">" rel=preconnect href="{self.base}">'
             f'<img src="x:" onerror="{beacon}">'
             f"<script>{beacon}</script>"
             f'<svg onload="{beacon}"></svg>'
@@ -100,6 +110,7 @@ class HostileMailWebViewTests(unittest.TestCase):
         self.assertIn("typed", editor.get_plain())
         self.assertIn("Hello", editor.get_plain())
         self.assertEqual(self.server.hits, [])
+        self.assertEqual(self.server.connections, 0)
         self.assertEqual(editor.web_view.get_uri(), "about:blank")
 
     def test_reader_does_not_follow_meta_refresh(self) -> None:
@@ -125,6 +136,7 @@ class HostileMailWebViewTests(unittest.TestCase):
         _pump(3)
 
         self.assertEqual(self.server.hits, [])
+        self.assertEqual(self.server.connections, 0)
         self.assertEqual(pane._web_view.get_uri(), "about:blank")
         self.assertEqual(opened, [])
 
@@ -134,6 +146,27 @@ class HostileMailWebViewTests(unittest.TestCase):
         _pump(5, until=lambda: bool(self.server.hits))
         _pump(1)
         self.assertEqual(self.server.hits, ["/pixel"])
+
+
+    def test_pasted_html_does_not_connect(self) -> None:
+        editor = ComposeBodyEditor()
+        editor.set_html_fragment("<p>Hello</p>")
+        _pump(2)
+        pasted = f'a<link rel="preconnect" href="{self.base}">b'
+        editor._run_js(
+            "document.getElementById('editor').focus();"
+            f"document.execCommand('insertHTML', false, {json.dumps(pasted)});"
+        )
+        _pump(3)
+        changes: list[str] = []
+        editor.connect_changed(lambda: changes.append(editor.get_plain()))
+        editor._run_js(
+            "document.getElementById('editor').dispatchEvent(new Event('input'));"
+        )
+        _pump(5, until=lambda: bool(changes))
+
+        self.assertIn("ab", editor.get_plain())
+        self.assertEqual(self.server.connections, 0)
 
 
 class LinkSchemeTests(unittest.TestCase):
