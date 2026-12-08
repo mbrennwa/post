@@ -30,6 +30,7 @@ from post.header_bar import add_end_window_controls, apply_header_corner_inset
 from post.icon_utils import apply_window_icon
 from post.mail import MailService
 from post.mail.mailto import MailtoCompose
+from post.reader.html import sanitize_outbound_html
 from post.mail.compose import (
     ComposeAttachment,
     body_mentions_attachment,
@@ -2309,7 +2310,7 @@ class ComposeWindow(Adw.Window):
         ):
             body = self._draft_body_plain_snapshot
         body_html = self._body_view.expand_inline_images(
-            self._resolve_outbound_body_html(body)
+            sanitize_outbound_html(self._resolve_outbound_body_html(body))
         )
 
         in_reply_to = None
