@@ -1250,7 +1250,8 @@ def _format_start_tag(tag: str, attrs: list[tuple[str, str | None]]) -> str:
         if value is None:
             attr_parts.append(f" {name}")
         else:
-            attr_parts.append(f' {name}="{value}"')
+            # The parser decoded the value, so encode it again (#602).
+            attr_parts.append(f' {name}="{html.escape(value, quote=True)}"')
     return f"<{tag}{''.join(attr_parts)}>"
 
 
@@ -1534,6 +1535,115 @@ class _AdaptationClassMarker(_KeepCharRefs):
         self._parts.append(f"<?{data}>")
 
 
+# Elements and attributes that may leave Post in a message body.
+_SENDABLE_TAGS = frozenset(
+    """a abbr acronym address article aside b bdi bdo big blockquote br caption
+    center cite code col colgroup dd del details dfn dir div dl dt em figcaption
+    figure font footer h1 h2 h3 h4 h5 h6 header hr i img ins kbd li main mark
+    menu nav ol p pre q rp rt ruby s samp section small span strike strong sub
+    summary sup table tbody td tfoot th thead time tr tt u ul var wbr""".split()
+)
+_SENDABLE_ATTRS = frozenset(
+    """abbr align alt background bgcolor border cellpadding cellspacing char
+    charoff cite class color colspan datetime dir face headers height href
+    hspace lang name nowrap open reversed rowspan rules scope size span src
+    start style summary title type valign value vspace width""".split()
+)
+_URL_ATTRS = frozenset({"background", "cite", "href", "src"})
+_SENDABLE_SCHEMES = frozenset({"cid", "ftp", "http", "https", "mailto", "tel"})
+_SENDABLE_DATA_IMAGE = re.compile(r"data:image/(?:png|jpe?g|gif|webp|bmp)[;,]")
+# Removed together with what they contain.
+_DROPPED_WITH_CONTENT = frozenset(
+    """applet iframe math noembed noframes noscript object script select style
+    svg template textarea title""".split()
+)
+# A parent's end tag closes these; writing theirs late can add empty elements.
+_OPTIONAL_END_TAGS = frozenset("dd dt li p tbody td tfoot th thead tr".split())
+
+
+def _url_is_sendable(url: str) -> bool:
+    # Browsers ignore spaces and control characters inside a scheme.
+    compact = re.sub(r"[\x00-\x20]", "", url).lower()
+    scheme = re.match(r"([a-z][a-z0-9+.-]*):", compact)
+    if scheme is None or scheme.group(1) in _SENDABLE_SCHEMES:
+        return True
+    return _SENDABLE_DATA_IMAGE.match(compact) is not None
+
+
+class _OutboundSanitizer(_KeepCharRefs):
+    """Rebuild a body from allowed elements; everything else is dropped or escaped."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._open: list[str] = []
+        self._dropping: list[str] = []
+
+    def get_result(self) -> str:
+        self._close_from(0)
+        return "".join(self._parts)
+
+    def _close_from(self, index: int) -> None:
+        for tag in reversed(self._open[index:]):
+            if tag not in _OPTIONAL_END_TAGS:
+                self._parts.append(f"</{tag}>")
+        del self._open[index:]
+
+    def _keep_reference(self, reference: str) -> None:
+        if not self._dropping:
+            super()._keep_reference(reference)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in _DROPPED_WITH_CONTENT:
+            self._dropping.append(tag)
+            return
+        if self._dropping or tag not in _SENDABLE_TAGS:
+            return
+        kept = [
+            (name, value)
+            for name, value in attrs
+            if name in _SENDABLE_ATTRS
+            and (name not in _URL_ATTRS or _url_is_sendable(value or ""))
+        ]
+        self._parts.append(_format_start_tag(tag, kept))
+        if tag not in _VOID_HTML_ELEMENTS:
+            self._open.append(tag)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag not in _DROPPED_WITH_CONTENT:
+            self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._dropping:
+            if tag == self._dropping[-1]:
+                self._dropping.pop()
+            return
+        # An end tag without a matching start must not close anything of ours.
+        for index in range(len(self._open) - 1, -1, -1):
+            if self._open[index] == tag:
+                self._close_from(index + 1)
+                self._open.pop()
+                self._parts.append(f"</{tag}>")
+                return
+
+    def handle_data(self, data: str) -> None:
+        if not self._dropping:
+            self._parts.append(html.escape(data, quote=False))
+
+
+def sanitize_outbound_html(body_html: str | None) -> str | None:
+    """Remove active markup from a body before it is sent or saved.
+
+    Quoted and stored mail comes from other people. Comments, scripts, event
+    handlers, frames, forms and unusual link schemes are not passed on.
+    """
+    if not body_html:
+        return body_html
+    sanitizer = _OutboundSanitizer()
+    sanitizer.feed(body_html)
+    sanitizer.close()
+    return sanitizer.get_result()
+
+
 _LINK_TAG_OPEN = re.compile(r"<link(?=[\s/>])", re.IGNORECASE)
 
 
@@ -1735,11 +1845,7 @@ class _OutboundShellTextStripper(HTMLParser):
         remaining = " ".join(c for c in classes if c not in _SHELL_TEXT_MARKERS)
         if remaining:
             updated.append(("class", remaining))
-        escaped = [
-            (name, html.escape(value, quote=True) if value is not None else None)
-            for name, value in updated
-        ]
-        replacement = _format_start_tag(tag, escaped)
+        replacement = _format_start_tag(tag, updated)
         raw = self.get_starttag_text()
         if raw.endswith("/>"):
             replacement = replacement[:-1] + "/>"
