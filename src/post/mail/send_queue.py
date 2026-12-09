@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import shutil
@@ -18,6 +19,8 @@ from typing import Any, Mapping, Sequence
 from .compose import ComposeAttachment
 from .helpers import format_message_datetime, paginate_messages
 from .queue_attachments import load_attachment_sidecars, write_attachment_sidecars
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -43,6 +46,8 @@ class QueuedOutboundMessage:
     retry_pending: bool = False
     # When the server first postponed this message, for the hold limit (#583).
     postponed_since: float | None = None
+    # How often a send ran out of time in a row, for the retry limit (#604).
+    timeout_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -107,6 +112,11 @@ class QueuedOutboundMessage:
                 float(data["postponed_since"])
                 if isinstance(data.get("postponed_since"), (int, float))
                 else None
+            ),
+            timeout_count=(
+                int(data["timeout_count"])
+                if isinstance(data.get("timeout_count"), int)
+                else 0
             ),
         )
 
@@ -240,10 +250,34 @@ def _write_attachment_sidecars(
 def load_queued_attachments(
     queue_id: str,
     message: QueuedOutboundMessage,
+    *,
+    strict: bool = False,
 ) -> list[ComposeAttachment]:
+    """Load a queued message's attachments.
+
+    With *strict*, an unreadable file raises ``MissingQueuedAttachment``
+    instead of being left out; sending must use it (#604).
+    """
     return load_attachment_sidecars(
-        outbox_dir(), queue_id, message.attachments
+        outbox_dir(), queue_id, message.attachments, strict=strict
     )
+
+
+def queued_send_size(queue_id: str, message: QueuedOutboundMessage) -> int:
+    """Bytes a send of this item has to upload, roughly (#604)."""
+    size = len(message.body) + len(message.body_html or "")
+    for ref in message.attachments or []:
+        rel_path = ref.get("path")
+        if not rel_path:
+            continue
+        try:
+            size += os.path.getsize(
+                os.path.join(_queued_attachment_dir(queue_id), rel_path)
+            )
+        except OSError:
+            pass
+    return size
+
 
 def load_queued_outbound_message(queue_id: str) -> QueuedOutboundMessage:
     path = os.path.join(outbox_dir(), f"{queue_id}.json")
@@ -320,6 +354,8 @@ def enqueue_outbound_message(
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2)
             handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_path, path)
     finally:
         if os.path.exists(tmp_path):
@@ -345,6 +381,10 @@ def _outbound_queue_payload(message: QueuedOutboundMessage) -> dict[str, Any]:
     else:
         payload.pop("message_date", None)
     payload["submitted"] = bool(message.submitted)
+    if message.timeout_count:
+        payload["timeout_count"] = message.timeout_count
+    else:
+        payload.pop("timeout_count", None)
     if message.sent_copy_error:
         payload["sent_copy_error"] = message.sent_copy_error
     else:
@@ -365,6 +405,8 @@ def _rewrite_queued_outbound_message(
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2)
             handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_path, path)
     finally:
         if os.path.exists(tmp_path):
@@ -401,6 +443,7 @@ def clear_outbound_send_error(queue_id: str) -> bool:
     if not is_outbound_parked(message):
         return False
     message.send_error = None
+    message.timeout_count = 0
     _rewrite_queued_outbound_message(queue_id, message)
     return True
 
@@ -420,6 +463,15 @@ def set_outbound_postponed_since(queue_id: str, since: float | None) -> None:
     if message.postponed_since == since:
         return
     message.postponed_since = since
+    _rewrite_queued_outbound_message(queue_id, message)
+
+
+def set_outbound_timeout_count(queue_id: str, count: int) -> None:
+    """Record how many sends in a row ran out of time (#604)."""
+    message = load_queued_outbound_message(queue_id)
+    if message.timeout_count == count:
+        return
+    message.timeout_count = count
     _rewrite_queued_outbound_message(queue_id, message)
 
 
@@ -477,7 +529,8 @@ def list_queued_outbound_messages() -> list[tuple[str, QueuedOutboundMessage]]:
                 continue
             queue_id = name.removesuffix(".json")
             queued.append((queue_id, QueuedOutboundMessage.from_dict(data)))
-        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            log.warning("Skipping unreadable Outbox item %s: %s", name, exc)
             continue
     return queued
 

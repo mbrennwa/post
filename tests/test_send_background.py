@@ -54,11 +54,12 @@ class RunOutboundSendTests(unittest.TestCase):
 
         self.mail.submit_interactive.side_effect = _run_named
 
+    @mock.patch("post.compose_window.OutboxLock")
     @mock.patch("post.compose_window.new_outbound_queue_id", return_value="queue-1")
     @mock.patch("post.compose_window.persist_outbound_send", return_value="queue-1")
     @mock.patch("post.compose_window.GLib.idle_add", side_effect=_run_idle_add)
     def test_success_sets_message_sent(
-        self, _idle_add, _persist, _queue_id
+        self, _idle_add, _persist, _queue_id, lock_class
     ) -> None:
         outbox_changed = mock.Mock()
         run_outbound_send(
@@ -69,12 +70,14 @@ class RunOutboundSendTests(unittest.TestCase):
             on_draft_saved=None,
             request=self.request,
         )
-        self.mail.claim_outbound_delivery.assert_called_once_with("queue-1")
+        lock_class.try_acquire.assert_called_once_with("queue-1")
         self.mail.begin_outbound_send.assert_called_once()
         self.mail.end_outbound_send.assert_called_once()
-        self.mail.release_outbound_delivery.assert_called_once_with("queue-1")
+        lock_class.try_acquire.return_value.release.assert_called_once_with()
         outbox_changed.assert_called()
-        self.mail.deliver_outbound_queue_item.assert_called_once_with("queue-1")
+        self.mail.deliver_outbound_queue_item.assert_called_once_with(
+            "queue-1", lock_held=True
+        )
         self.assertEqual(self.status_messages, ["Message sent"])
 
     @mock.patch("post.compose_window.new_outbound_queue_id", return_value="queue-1")

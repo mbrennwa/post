@@ -110,6 +110,7 @@ from post.mail.draft_queue import (
     read_queued_draft,
     remove_queued_draft,
 )
+from post.mail.outbox_lock import OUTBOX_ITEM_BUSY, OutboxLock
 from post.mail.send_delay import OutboundSendDelayScheduler
 from post.mail.fetch_policy import download_note
 from post.mail.network_errors import (
@@ -2981,6 +2982,7 @@ class MainWindow(Adw.ApplicationWindow):
         source_folder_name: str | None = None,
         source_message_uid: str | None = None,
         outbox_queue_id: str | None = None,
+        outbox_lock: OutboxLock | None = None,
         mailto: MailtoCompose | None = None,
     ) -> None:
         window = ComposeWindow(
@@ -3000,6 +3002,7 @@ class MainWindow(Adw.ApplicationWindow):
             source_folder_name=source_folder_name,
             source_message_uid=source_message_uid,
             outbox_queue_id=outbox_queue_id,
+            outbox_lock=outbox_lock,
             mailto=mailto,
         )
         self._track_window(self._compose_windows, window)
@@ -7658,14 +7661,27 @@ class MainWindow(Adw.ApplicationWindow):
     def _open_compose_from_outbox(self, queue_id: str) -> None:
         if not self._current_account:
             return
+        # The composer keeps the lock while it is open, so that no flush, retry
+        # or timer sends the old version meanwhile (#604).
+        lock = OutboxLock.try_acquire(queue_id)
+        if lock is None:
+            show_toast(self, OUTBOX_ITEM_BUSY)
+            return
         self._send_delay_scheduler.cancel(queue_id)
         self._present_compose_window(
             self._current_account,
             mode="outbox",
             outbox_queue_id=queue_id,
+            outbox_lock=lock,
         )
 
     def _move_outbox_to_drafts(self, queue_id: str) -> None:
+        # Held until the draft is saved and the Outbox item is gone, so a flush
+        # cannot send it in between (#604).
+        lock = OutboxLock.try_acquire(queue_id)
+        if lock is None:
+            show_toast(self, OUTBOX_ITEM_BUSY)
+            return
         self._send_delay_scheduler.cancel(queue_id)
 
         def worker() -> None:
@@ -7693,6 +7709,8 @@ class MainWindow(Adw.ApplicationWindow):
             except Exception as exc:
                 log.exception("Failed to move outbox message to drafts")
                 error = exc
+            finally:
+                lock.release()
             GLib.idle_add(
                 self._on_outbox_moved_to_drafts,
                 error,
@@ -7763,39 +7781,49 @@ class MainWindow(Adw.ApplicationWindow):
             drafts_folders: dict[str, str] = {}
             for queue_id in queue_ids:
                 account_uid = ""
-                try:
-                    queued = try_load_queued_outbound_message(queue_id)
-                    if queued is None:
-                        # Already moved/removed by an earlier stop or move.
-                        continue
-                    account_uid = queued.account_uid
-                    attachments = load_queued_attachments(queue_id, queued)
-                    drafts_folder, draft_uid = self._mail.save_draft(
-                        queued.account_uid,
-                        to=queued.to,
-                        cc=queued.cc,
-                        bcc=queued.bcc,
-                        subject=queued.subject,
-                        body=queued.body,
-                        body_html=queued.body_html,
-                        in_reply_to=queued.in_reply_to,
-                        references=queued.references,
-                        attachments=attachments or None,
-                    )
-                    remove_queued_outbound_message(queue_id)
-                    if is_queued_draft_id(draft_uid):
-                        queued_moved[account_uid] = queued_moved.get(account_uid, 0) + 1
-                    else:
-                        moved[account_uid] = moved.get(account_uid, 0) + 1
-                    if drafts_folder:
-                        drafts_folders[account_uid] = drafts_folder
-                except Exception:
-                    log.exception(
-                        "Failed to move delayed outbox message %s to drafts",
-                        queue_id,
-                    )
-                    key = account_uid or queue_id
+                # Another sender or an open composer may have the item (#604).
+                lock = OutboxLock.try_acquire(queue_id)
+                if lock is None:
+                    peek = try_load_queued_outbound_message(queue_id)
+                    key = peek.account_uid if peek is not None else queue_id
                     failed[key] = failed.get(key, 0) + 1
+                    continue
+                try:
+                    try:
+                        queued = try_load_queued_outbound_message(queue_id)
+                        if queued is None:
+                            # Already moved/removed by an earlier stop or move.
+                            continue
+                        account_uid = queued.account_uid
+                        attachments = load_queued_attachments(queue_id, queued)
+                        drafts_folder, draft_uid = self._mail.save_draft(
+                            queued.account_uid,
+                            to=queued.to,
+                            cc=queued.cc,
+                            bcc=queued.bcc,
+                            subject=queued.subject,
+                            body=queued.body,
+                            body_html=queued.body_html,
+                            in_reply_to=queued.in_reply_to,
+                            references=queued.references,
+                            attachments=attachments or None,
+                        )
+                        remove_queued_outbound_message(queue_id)
+                        if is_queued_draft_id(draft_uid):
+                            queued_moved[account_uid] = queued_moved.get(account_uid, 0) + 1
+                        else:
+                            moved[account_uid] = moved.get(account_uid, 0) + 1
+                        if drafts_folder:
+                            drafts_folders[account_uid] = drafts_folder
+                    except Exception:
+                        log.exception(
+                            "Failed to move delayed outbox message %s to drafts",
+                            queue_id,
+                        )
+                        key = account_uid or queue_id
+                        failed[key] = failed.get(key, 0) + 1
+                finally:
+                    lock.release()
             GLib.idle_add(
                 self._on_stop_sending_finished,
                 moved,
@@ -7850,14 +7878,26 @@ class MainWindow(Adw.ApplicationWindow):
     def _delete_queued_messages(self, queue_ids: list[str]) -> None:
         if not self._current_account:
             return
+        busy = 0
         for queue_id in queue_ids:
-            self._send_delay_scheduler.cancel(queue_id)
-            remove_queued_outbound_message(queue_id)
-        count = len(queue_ids)
+            lock = OutboxLock.try_acquire(queue_id)
+            if lock is None:
+                busy += 1
+                continue
+            try:
+                self._send_delay_scheduler.cancel(queue_id)
+                remove_queued_outbound_message(queue_id)
+            finally:
+                lock.release()
+        count = len(queue_ids) - busy
         if count == 1:
-            self._set_status("Removed 1 queued message")
+            status = "Removed 1 queued message"
         else:
-            self._set_status(f"Removed {count} queued messages")
+            status = f"Removed {count} queued messages"
+        if busy:
+            status = f"{status}. {busy} could not be removed: {OUTBOX_ITEM_BUSY}"
+            show_toast(self, OUTBOX_ITEM_BUSY)
+        self._set_status(status)
         self._on_outbox_changed()
 
     def _delete_queued_drafts(

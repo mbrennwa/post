@@ -104,15 +104,22 @@ from .message_flags import (
 )
 from .local_delivery import all_recipients_local, can_deliver_locally, deliver_local_message
 from .io_thread import get_mail_io_thread, is_mail_io_thread, run_on_mail_thread
+from .outbox_lock import OUTBOX_ITEM_BUSY, OutboxLock
+from .queue_attachments import MissingQueuedAttachment
 from .send_errors import (
     MESSAGE_QUEUED,
     SENT_COPY_NOT_SAVED,
     SYSTEM_MAIL_EXTERNAL_RECIPIENTS,
+    TIMEOUT_RETRY_LIMIT,
+    AttachmentMissing,
+    OutboxItemBusy,
     SendDeferred,
     SendError,
     SendQueued,
     SendRejected,
+    SendTimedOut,
     SentCopyNotFiled,
+    timed_out_too_often_error,
     format_outbox_failure_toast,
     format_sent_copy_failure_toast,
     is_permanent_send_error,
@@ -171,9 +178,11 @@ from .send_queue import (
     load_queued_outbound_message,
     mark_outbound_submitted,
     park_outbound_message,
+    queued_send_size,
     remember_outbound_mime_identifiers,
     set_outbound_postponed_since,
     set_outbound_retry_pending,
+    set_outbound_timeout_count,
     remove_queued_outbound_message,
     set_outbound_sent_copy_error,
 )
@@ -283,6 +292,9 @@ _HELPER_DELIVERY_ERRORS: dict[str, type[Exception]] = {
         SendQueued,
         SendDeferred,
         SendRejected,
+        SendTimedOut,
+        OutboxItemBusy,
+        AttachmentMissing,
         SentCopyNotFiled,
         ValueError,
         FileNotFoundError,
@@ -293,7 +305,22 @@ _HELPER_DELIVERY_ERRORS: dict[str, type[Exception]] = {
 _SKIP_BACKENDS = frozenset({"rss", "vfolder"})
 DEFAULT_MESSAGE_PAGE_SIZE = 50
 _SEND_TIMEOUT_SECONDS = 30
-_SEND_AND_FILE_TIMEOUT_SECONDS = 90.0
+# The time a send may take grows with its size, so that a large attachment on
+# a slow uplink is not cut off every time (#604). Post gets no progress
+# reports from the send call, so the limit is a fixed budget for the size.
+_SEND_TIMEOUT_BASE_SECONDS = 60
+_SEND_MIN_BYTES_PER_SECOND = 16 * 1024
+_SEND_TIMEOUT_MAX_SECONDS = 30 * 60
+# Slack on top of a send for filing the Sent copy and the helper round trip.
+_SEND_CALL_SLACK_SECONDS = _SEND_TIMEOUT_SECONDS + 30.0
+
+
+def send_timeout_seconds(size_bytes: int) -> float:
+    """How long a send of *size_bytes* may take before it is given up (#604)."""
+    return min(
+        _SEND_TIMEOUT_MAX_SECONDS,
+        _SEND_TIMEOUT_BASE_SECONDS + size_bytes / _SEND_MIN_BYTES_PER_SECOND,
+    )
 _DRAFT_TIMEOUT_SECONDS = 30
 # Camel transfer_messages_to_sync can hang on M365 after Graph already moved
 # the message. Bound the call and soft-succeed when source UIDs are gone.
@@ -1059,7 +1086,6 @@ class MailService:
     _folder_transfers_cond: threading.Condition = field(
         default_factory=threading.Condition, init=False, repr=False
     )
-    _active_outbound_deliveries: set[str] = field(default_factory=set, init=False)
     _flushing_operation_queue: bool = field(default=False, init=False)
     _flushing_queue_ids: set[str] = field(default_factory=set, init=False, repr=False)
     _operation_flush_scheduled: bool = field(default=False, init=False)
@@ -2532,19 +2558,6 @@ class MailService:
             )
             self._outbound_sends_in_progress = 0
             self._outbound_sends_cond.notify_all()
-
-    def claim_outbound_delivery(self, queue_id: str) -> None:
-        """Reserve an outbox item for an active compose delivery worker."""
-        with self._outbound_sends_cond:
-            self._active_outbound_deliveries.add(queue_id)
-
-    def release_outbound_delivery(self, queue_id: str) -> None:
-        with self._outbound_sends_cond:
-            self._active_outbound_deliveries.discard(queue_id)
-
-    def _is_outbound_delivery_claimed(self, queue_id: str) -> bool:
-        with self._outbound_sends_cond:
-            return queue_id in self._active_outbound_deliveries
 
     def begin_outbound_send(self) -> None:
         self._begin_outbound_send()
@@ -4296,22 +4309,25 @@ class MailService:
     def _flush_send_queue_via_helpers(
         self, *, force: bool, retry_only: bool = False
     ) -> FlushSendQueueResult:
-        counts: dict[str, int] = {}
-        for _queue_id, message in list_queued_outbound_messages():
+        budgets: dict[str, float] = {}
+        for queue_id, message in list_queued_outbound_messages():
             if retry_only and not is_outbound_due_for_retry(message):
                 continue
-            counts[message.account_uid] = counts.get(message.account_uid, 0) + 1
+            budgets[message.account_uid] = budgets.get(
+                message.account_uid, 0.0
+            ) + self._outbound_call_budget(queue_id, message)
         sent = 0
         parked_count = 0
         error_message: str | None = None
         failed_account_uid: str | None = None
         sign_in_required = False
-        for account_uid in sorted(counts):
+        for account_uid in sorted(budgets):
             if not self.account_may_contact_server(account_uid):
                 continue
-            timeout = max(
-                120.0, _SEND_AND_FILE_TIMEOUT_SECONDS * counts[account_uid]
-            )
+            timeout = max(120.0, budgets[account_uid])
+            # The sends run in the helper. Count them here, so that quitting
+            # waits for them instead of cutting a send off (#604).
+            self._begin_outbound_send()
             try:
                 payload = self._camel_helper_call(
                     "flush_account_send_queue",
@@ -4335,6 +4351,8 @@ class MailService:
                     error_message = user_send_error_message(exc)
                     failed_account_uid = account_uid
                 continue
+            finally:
+                self._end_outbound_send()
             if not isinstance(payload, dict):
                 continue
             sent += int(payload.get("sent") or 0)
@@ -4675,8 +4693,15 @@ class MailService:
                 from_queue=False,
             )
 
-    def deliver_outbound_queue_item(self, queue_id: str) -> None:
-        """SMTP-deliver a persisted outbox item and remove it once Sent is filed."""
+    def deliver_outbound_queue_item(
+        self, queue_id: str, *, lock_held: bool = False
+    ) -> None:
+        """SMTP-deliver a persisted outbox item and remove it once Sent is filed.
+
+        The item's lock (``OutboxLock``) is needed. A caller that holds it for
+        the whole call says so with *lock_held*; otherwise it is taken here and
+        ``OutboxItemBusy`` is raised if someone else has the item (#604).
+        """
         if camel_helpers_enabled():
             queued = load_queued_outbound_message(queue_id)
             try:
@@ -4684,15 +4709,36 @@ class MailService:
                     "deliver_outbound_queue_item",
                     queued.account_uid,
                     [queue_id],
-                    timeout=_SEND_AND_FILE_TIMEOUT_SECONDS,
+                    {"lock_held": lock_held},
+                    timeout=self._outbound_call_budget(queue_id, queued),
                 )
             except CamelHelperError as exc:
                 self._reraise_helper_delivery_error(exc)
             return
         if is_mail_io_thread():
-            self._deliver_outbound_queue_item_impl(queue_id)
+            self._deliver_outbound_queue_item_impl(queue_id, lock_held=lock_held)
             return
-        get_mail_io_thread().run_sync(self._deliver_outbound_queue_item_impl, queue_id)
+        get_mail_io_thread().run_sync(
+            self._deliver_outbound_queue_item_impl, queue_id, lock_held=lock_held
+        )
+
+    @staticmethod
+    def _outbound_call_budget(queue_id: str, queued: QueuedOutboundMessage) -> float:
+        """Seconds a helper call that sends this item may take."""
+        return (
+            send_timeout_seconds(queued_send_size(queue_id, queued))
+            + _SEND_CALL_SLACK_SECONDS
+        )
+
+    @staticmethod
+    def _load_attachments_for_send(
+        queue_id: str, queued: QueuedOutboundMessage
+    ) -> list[ComposeAttachment]:
+        """Load the attachments, or hold the message if one is missing (#604)."""
+        try:
+            return load_queued_attachments(queue_id, queued, strict=True)
+        except MissingQueuedAttachment as exc:
+            raise AttachmentMissing(exc.filename) from exc
 
     def _reraise_helper_delivery_error(self, exc: CamelHelperError) -> None:
         """Raise the error type the helper raised, so callers can act on it."""
@@ -4702,10 +4748,24 @@ class MailService:
         message = str(exc).removeprefix(f"{exc.error_type}: ")
         raise error_class(message) from exc
 
-    def _deliver_outbound_queue_item_impl(self, queue_id: str) -> None:
+    def _deliver_outbound_queue_item_impl(
+        self, queue_id: str, lock_held: bool = False
+    ) -> None:
+        lock: OutboxLock | None = None
+        if not lock_held:
+            lock = OutboxLock.try_acquire(queue_id)
+            if lock is None:
+                raise OutboxItemBusy(OUTBOX_ITEM_BUSY)
+        try:
+            self._deliver_locked_outbound_item(queue_id)
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def _deliver_locked_outbound_item(self, queue_id: str) -> None:
         with self._lock:
             queued = load_queued_outbound_message(queue_id)
-            attachments = load_queued_attachments(queue_id, queued)
+            attachments = self._load_attachments_for_send(queue_id, queued)
         self._send_message_unlocked(
             queued.account_uid,
             to=queued.to,
@@ -4887,7 +4947,13 @@ class MailService:
                     raise SendError(SYSTEM_MAIL_EXTERNAL_RECIPIENTS)
 
         cancellable = Gio.Cancellable()
-        timer = threading.Timer(_SEND_TIMEOUT_SECONDS, cancellable.cancel)
+        send_size = (
+            len(body)
+            + len(body_html or "")
+            + sum(len(item.data) for item in attachments or ())
+        )
+        send_timeout = send_timeout_seconds(send_size)
+        timer = threading.Timer(send_timeout, cancellable.cancel)
         timer.start()
         transport: Camel.Transport | None = None
         ok = False
@@ -4916,6 +4982,11 @@ class MailService:
             )
             network_exc: BaseException = (
                 TimeoutError() if cancellable.is_cancelled() else exc
+            )
+            # Our own timer, or the socket's: either way the send ran out of
+            # time (#604).
+            timed_out = cancellable.is_cancelled() or exc.matches(
+                Gio.io_error_quark(), Gio.IOErrorEnum.TIMED_OUT
             )
             rejection = None
             if not cancellable.is_cancelled() and exc.matches(
@@ -4954,14 +5025,29 @@ class MailService:
                         self._set_outbound_postponed_since(queue_id, None)
                         raise postponed_too_long_error(rejection) from exc
                     self._set_outbound_postponed_since(queue_id, since)
+                if timed_out:
+                    timeouts = self._count_outbound_timeout(queue_id)
+                    if timeouts >= TIMEOUT_RETRY_LIMIT:
+                        # Retrying forever re-uploads the message every few
+                        # minutes and holds up the others (#604).
+                        log.warning(
+                            "Send timed out %d times; holding account=%s",
+                            timeouts,
+                            account_uid,
+                        )
+                        self._set_outbound_retry(queue_id, False)
+                        raise timed_out_too_often_error(timeouts) from exc
+                    self._set_outbound_retry(queue_id, True)
+                    raise SendTimedOut(MESSAGE_QUEUED) from exc
                 self._set_outbound_retry(queue_id, True)
                 raise rejection or SendQueued(MESSAGE_QUEUED) from exc
             # Any other outcome ends a run of postponements.
             self._set_outbound_postponed_since(queue_id, None)
+            self._set_outbound_timeout_count(queue_id, 0)
             if cancellable.is_cancelled():
                 log.warning(
                     "Send timed out after %ds account=%s",
-                    _SEND_TIMEOUT_SECONDS,
+                    send_timeout,
                     account_uid,
                 )
                 raise SendError(user_send_error_message(TimeoutError())) from exc
@@ -5028,6 +5114,26 @@ class MailService:
             set_outbound_postponed_since(queue_id, since)
         except FileNotFoundError:
             log.debug("Outbox item %s vanished before its postpone time", queue_id)
+
+    def _count_outbound_timeout(self, queue_id: str | None) -> int:
+        """Count one more timed-out send of this item; return the new count."""
+        if not queue_id:
+            return 1
+        try:
+            count = load_queued_outbound_message(queue_id).timeout_count + 1
+            set_outbound_timeout_count(queue_id, count)
+        except FileNotFoundError:
+            log.debug("Outbox item %s vanished before its timeout count", queue_id)
+            return 1
+        return count
+
+    def _set_outbound_timeout_count(self, queue_id: str | None, count: int) -> None:
+        if not queue_id:
+            return
+        try:
+            set_outbound_timeout_count(queue_id, count)
+        except FileNotFoundError:
+            log.debug("Outbox item %s vanished before its timeout count", queue_id)
 
     def _set_outbound_retry(self, queue_id: str | None, pending: bool) -> None:
         if not queue_id:
@@ -5111,6 +5217,16 @@ class MailService:
             attachment_payloads=attachments,
         )
 
+    @staticmethod
+    def _is_outbound_due(
+        message: QueuedOutboundMessage, *, force: bool, retry_only: bool
+    ) -> bool:
+        if retry_only and not is_outbound_due_for_retry(message):
+            return False
+        if not force and is_outbound_parked(message):
+            return False
+        return force or is_outbound_ready_to_send(message)
+
     def _flush_send_queue_unlocked(
         self,
         *,
@@ -5127,18 +5243,35 @@ class MailService:
         first_park_to: list[str] | None = None
         sign_in_required = False
         skip_accounts: set[str] = set()
-        for queue_id, queued in list_queued_outbound_messages():
-            if account_uid is not None and queued.account_uid != account_uid:
+        timed_out_by_account: dict[str, int] = {}
+        for queue_id, listed in list_queued_outbound_messages():
+            if account_uid is not None and listed.account_uid != account_uid:
                 continue
-            if queued.account_uid in skip_accounts:
+            if listed.account_uid in skip_accounts:
                 continue
-            if retry_only and not is_outbound_due_for_retry(queued):
+            if not self._is_outbound_due(
+                listed, force=force, retry_only=retry_only
+            ):
                 continue
-            if not force and is_outbound_parked(queued):
+            # Busy means a composer, another flush or a delete has the item.
+            lock = OutboxLock.try_acquire(queue_id)
+            if lock is None:
                 continue
-            if not force and not is_outbound_ready_to_send(queued):
+            # The list was read before the lock: the item may have been
+            # deleted, edited or sent since, so look at it again (#604).
+            try:
+                queued = load_queued_outbound_message(queue_id)
+            except FileNotFoundError:
+                lock.release()
                 continue
-            if self._is_outbound_delivery_claimed(queue_id):
+            except (OSError, ValueError, KeyError, TypeError):
+                lock.release()
+                log.warning("Skipping unreadable Outbox item %s", queue_id)
+                continue
+            if not self._is_outbound_due(
+                queued, force=force, retry_only=retry_only
+            ):
+                lock.release()
                 continue
             self._begin_outbound_send()
             try:
@@ -5153,7 +5286,9 @@ class MailService:
                         body_html=queued.body_html,
                         in_reply_to=queued.in_reply_to,
                         references=queued.references,
-                        attachments=load_queued_attachments(queue_id, queued),
+                        attachments=self._load_attachments_for_send(
+                            queue_id, queued
+                        ),
                         from_queue=True,
                         queue_id=queue_id,
                     )
@@ -5172,8 +5307,19 @@ class MailService:
                 except SendDeferred:
                     # The server answered, so later messages may still go out.
                     continue
+                except SendTimedOut:
+                    # A large message can time out where smaller ones do not,
+                    # so go on; stop for this account after two in a row (#604).
+                    timeouts = timed_out_by_account.get(queued.account_uid, 0) + 1
+                    timed_out_by_account[queued.account_uid] = timeouts
+                    if timeouts >= 2:
+                        skip_accounts.add(queued.account_uid)
+                    continue
                 except SendQueued:
-                    break
+                    # Offline or unreachable: the rest of this account would
+                    # fail the same way. Other accounts may still go out.
+                    skip_accounts.add(queued.account_uid)
+                    continue
                 except SendError as exc:
                     if is_sign_in_required_error(exc):
                         log.warning(
@@ -5249,6 +5395,7 @@ class MailService:
                     sent += 1
             finally:
                 self._end_outbound_send()
+                lock.release()
         if parked_count and first_park_reason:
             error_message = format_outbox_failure_toast(
                 first_park_reason,

@@ -156,7 +156,7 @@ class SendTests(_QueueCase):
         self.service.deliver_outbound_queue_item.assert_not_called()
 
     def test_draft_is_hidden_as_soon_as_the_message_is_in_outbox(self) -> None:
-        def check(_queue_id) -> None:
+        def check(_queue_id, lock_held=False) -> None:
             self.assertEqual(
                 self.service._pending_uids_for_folder("acct-a", "Drafts"), {"42"}
             )
