@@ -71,12 +71,112 @@ _MESSAGE_TOO_LARGE = "This message is too large to send."
 _TOAST_SUBJECT_MAX = 48
 
 MESSAGE_QUEUED = (
-    "Message queued for sending when you're back online."
+    "Message is in Outbox. Post will send it when the mail server can be reached."
 )
 
 
 class SendQueued(SendError):
-    """Send was deferred because the network is unavailable."""
+    """Send did not go through now; the message stays in Outbox for a retry."""
+
+
+class SendDeferred(SendQueued):
+    """The server refused the message for now."""
+
+    def __init__(
+        self, message: str, *, target: str = "the message", reason: str = ""
+    ) -> None:
+        super().__init__(message)
+        # Kept so a postponement that lasts too long can be reported (#583).
+        self.target = target
+        self.reason = reason
+
+
+class SendRejected(SendError):
+    """The server refused the message.
+
+    The text quotes the server, so it must not be classified by its wording.
+    """
+
+
+_REJECTION_REASON_MAX = 200
+
+# Camel translates these prefixes but keeps the SMTP command names. "DATP" is
+# the spelling in the zh_CN translation.
+_SMTP_COMMAND_ERROR = re.compile(
+    r"^[^:：]{0,60}?(?:RCPT TO <(?P<address>[^>]*)>|MAIL FROM|DAT[AP]\b)"
+    r"[^:：]*[:：](?P<reason>.*)$",
+    re.DOTALL,
+)
+
+# Camel drops the three-digit reply code. When the server advertises
+# ENHANCEDSTATUSCODES (Gmail does), Camel also drops the x.y.z status code, so
+# only the wording is left; it then also cuts the first word of a reply that
+# has no status code. Wording that usually means "temporary" is matched here;
+# a postponement that lasts too long is held anyway (#583).
+_TEMPORARY_REASON = re.compile(
+    r"^4\.\d{1,3}\.\d{1,3}\b"
+    r"|gr[ae]ylist"
+    r"|temporar(?:y|il)"
+    r"|try(?: it)?(?: again)? later"
+    r"|retry later"
+    r"|try again in "
+    r"|at a later (?:point|time)"
+    r"|service (?:is )?(?:not available|unavailable)"
+    r"|too many (?:connections|concurrent|sessions)"
+    r"|too busy|server busy|system busy"
+    r"|rate[- ]?limit|throttl"
+    r"|mailbox (?:is )?full|over (?:the )?quota|quota exceeded"
+    r"|insufficient (?:system )?storage"
+    r"|local error in processing",
+    re.IGNORECASE,
+)
+
+# How long the server may keep postponing a message before it is held (#583).
+POSTPONE_LIMIT_SECONDS = 24 * 60 * 60
+
+
+def server_rejection_error(text: str) -> SendError | None:
+    """The error to raise for a server's refusal, quoting its reason.
+
+    Return None when *text* should be classified like any other send error.
+    """
+    command = _SMTP_COMMAND_ERROR.match(text.strip())
+    reason = command.group("reason") if command else text
+    reason = "".join(c for c in " ".join(reason.split()) if c.isprintable())
+    if len(reason) > _REJECTION_REASON_MAX:
+        reason = reason[: _REJECTION_REASON_MAX - 1] + "…"
+    reason = reason.rstrip(". ") or "no reason given"
+    address = command.group("address") if command else None
+    target = f"the message to {address}" if address else "the message"
+
+    permanent_code = re.match(r"5\.\d{1,3}\.\d{1,3}\b", reason)
+    if not permanent_code and _TEMPORARY_REASON.search(reason):
+        return SendDeferred(
+            f"The mail server postponed {target}: {reason}. "
+            "It is in Outbox and Post will try again.",
+            target=target,
+            reason=reason,
+        )
+    if command is None:
+        return None
+    # Sign-in, size and similar refusals have their own explanation. Network
+    # wording does not apply: the server answered.
+    if user_send_error_message(RuntimeError(reason)) not in (
+        _GENERIC_SEND_FAILED,
+        _SEND_TIMED_OUT,
+        _COULD_NOT_REACH_SERVER,
+    ):
+        return None
+    return SendRejected(f"The mail server rejected {target}: {reason}.")
+
+
+def postponed_too_long_error(deferred: SendDeferred) -> SendRejected:
+    """The error that holds a message the server postponed for too long."""
+    reason = deferred.reason or "no reason given"
+    return SendRejected(
+        f"The mail server postponed {deferred.target} for more than a day: "
+        f"{reason}."
+    )
 
 
 def _raw_error_text(exc: BaseException) -> str:
@@ -223,7 +323,7 @@ def _truncate_outbound_label(text: str) -> str:
 
 def user_send_error_message(exc: BaseException) -> str:
     """Return a short, user-friendly explanation for a send failure."""
-    if isinstance(exc, SendQueued):
+    if isinstance(exc, (SendQueued, SendRejected)):
         return exc.user_message
     if isinstance(exc, SendError):
         token_message = _token_expired_user_message(exc.user_message)
@@ -328,6 +428,8 @@ def is_permanent_send_error(exc: BaseException) -> bool:
         return False
     if isinstance(exc, SendQueued):
         return False
+    if isinstance(exc, SendRejected):
+        return True
     if isinstance(exc, TimeoutError):
         return False
     from post.mail.network_errors import (
