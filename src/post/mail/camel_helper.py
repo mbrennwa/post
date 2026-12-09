@@ -52,6 +52,7 @@ ALLOWED_METHODS = frozenset(
         "move_messages_to_trash",
         "apply_local_mutation",
         "restore_cancelled_transfer_messages",
+        "restore_moved_messages",
         "flush_next_account_operation",
         "toggle_message_seen",
         "toggle_message_flagged",
