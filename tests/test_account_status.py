@@ -243,6 +243,11 @@ class FlushSendQueueResultTests(unittest.TestCase):
             ),
             mock.patch("post.mail.eds.is_outbound_ready_to_send", return_value=True),
             mock.patch("post.mail.eds.load_queued_attachments", return_value=[]),
+            mock.patch("post.mail.eds.OutboxLock"),
+            mock.patch(
+                "post.mail.eds.load_queued_outbound_message",
+                side_effect=lambda queue_id: dict(queued_items)[queue_id],
+            ),
             mock.patch("post.mail.eds.park_outbound_message") as park,
         ):
             yield park
@@ -313,12 +318,13 @@ class FlushSendQueueResultTests(unittest.TestCase):
         self.assertEqual(result.sent, 1)
         self.assertEqual(service._send_message_unlocked.call_count, 2)
 
-    def test_flush_stops_on_send_queued(self) -> None:
+    def test_flush_skips_rest_of_account_on_send_queued(self) -> None:
         service = MailService(registry=mock.Mock())
         first = self._queued("acct-1")
-        second = self._queued("acct-2")
+        second = self._queued("acct-1")
+        other = self._queued("acct-2")
 
-        with self._flush_patches([("q1", first), ("q2", second)]):
+        with self._flush_patches([("q1", first), ("q2", second), ("q3", other)]):
             service._is_outbound_delivery_claimed = mock.Mock(return_value=False)
             service._begin_outbound_send = mock.Mock()
             service._end_outbound_send = mock.Mock()
@@ -327,8 +333,10 @@ class FlushSendQueueResultTests(unittest.TestCase):
             )
             result = service._flush_send_queue_unlocked(force=True)
 
+        # The account that could not be reached is left alone; another
+        # account still gets its turn (#604).
         self.assertEqual(result.sent, 0)
-        self.assertEqual(service._send_message_unlocked.call_count, 1)
+        self.assertEqual(service._send_message_unlocked.call_count, 2)
 
     def test_flush_skips_parked_unless_forced(self) -> None:
         service = MailService(registry=mock.Mock())

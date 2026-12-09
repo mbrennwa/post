@@ -149,5 +149,7 @@ class DelayedSendErrorTests(unittest.TestCase):
                 scheduler._send_now_worker(queue_id)
                 loaded = load_queued_outbound_message(queue_id)
 
-        mail.deliver_outbound_queue_item.assert_called_once_with(queue_id)
+        mail.deliver_outbound_queue_item.assert_called_once_with(
+            queue_id, lock_held=True
+        )
         self.assertFalse(is_outbound_parked(loaded))

@@ -102,6 +102,7 @@ from post.mail.draft_queue import (
     load_queued_draft_attachments,
     resolve_draft_uid,
 )
+from post.mail.outbox_lock import OUTBOX_ITEM_BUSY, OutboxLock
 from post.mail.send_queue import (
     load_queued_attachments,
     load_queued_outbound_message,
@@ -210,6 +211,9 @@ class OutboundSendRequest:
     draft_account_uid: str | None = None
     queue_id: str | None = None
     send_immediately: bool = False
+    # Held by the composer while it edits an Outbox item. Without it,
+    # run_outbound_send takes the item's lock itself (#604).
+    outbox_lock: OutboxLock | None = None
 
 
 def run_outbound_send(
@@ -261,9 +265,18 @@ def _run_outbound_send_worker(
 
     queue_id = request.queue_id or new_outbound_queue_id()
     draft_left = False
+    lock = request.outbox_lock
+    own_lock = False
     mail.begin_outbound_send()
     try:
-        mail.claim_outbound_delivery(queue_id)
+        if lock is None:
+            # Keeps a flush, a retry or a delete away from the item for as
+            # long as this send prepares and delivers it (#604).
+            lock = OutboxLock.try_acquire(queue_id)
+            own_lock = True
+            if lock is None:
+                not_saved(OUTBOX_ITEM_BUSY)
+                return
         try:
             account = mail.get_account(request.account_uid)
             validate_compose_mime_fields(
@@ -352,7 +365,7 @@ def _run_outbound_send_worker(
         log.debug("Starting SMTP delivery for outbox item %s", queue_id)
 
         try:
-            mail.deliver_outbound_queue_item(queue_id)
+            mail.deliver_outbound_queue_item(queue_id, lock_held=True)
         except SendQueued as exc:
             if on_outbox_changed is not None:
                 GLib.idle_add(_notify_outbox_changed, on_outbox_changed)
@@ -392,7 +405,8 @@ def _run_outbound_send_worker(
         )
     finally:
         mail.end_outbound_send()
-        mail.release_outbound_delivery(queue_id)
+        if own_lock and lock is not None:
+            lock.release()
         if draft_left:
             # After delivery, so a slow server delete does not hold it up.
             mail.process_draft_removals()
@@ -539,6 +553,7 @@ class _AddressCompletionUi:
 class ComposeWindow(Adw.Window):
     _owned_draft: OwnedDraft | None = None
     _saving_account_uid: str | None = None
+    _outbox_lock: OutboxLock | None = None
 
     def __init__(
         self,
@@ -559,6 +574,7 @@ class ComposeWindow(Adw.Window):
         source_folder_name: str | None = None,
         source_message_uid: str | None = None,
         outbox_queue_id: str | None = None,
+        outbox_lock: OutboxLock | None = None,
         mailto: MailtoCompose | None = None,
     ) -> None:
         super().__init__()
@@ -588,6 +604,8 @@ class ComposeWindow(Adw.Window):
         self._source_folder_name = source_folder_name
         self._source_message_uid = source_message_uid
         self._outbox_queue_id = outbox_queue_id
+        # Held for as long as this window can send or change the item.
+        self._outbox_lock = outbox_lock
         self._mailto = mailto
         self._saving_draft = False
         self._draft_save_generation = 0
@@ -793,6 +811,7 @@ class ComposeWindow(Adw.Window):
         self._update_save_draft_enabled()
         self.connect("close-request", self._on_close_request)
         self.connect("destroy", self._teardown_address_completions)
+        self.connect("destroy", self._release_outbox_lock)
         GLib.idle_add(self._set_initial_focus)
         GLib.idle_add(self._begin_load_source_attachments)
 
@@ -2473,15 +2492,22 @@ class ComposeWindow(Adw.Window):
             error = exc
         else:
             if outbox_queue_id is not None:
-                # Removed on this thread, so no flush can send it in between.
+                # This window holds the item's lock, so no flush can send it
+                # before it is removed.
                 remove_queued_outbound_message(outbox_queue_id)
                 GLib.idle_add(self._on_outbox_item_saved_as_draft)
         GLib.idle_add(
             self._on_save_draft_finished, generation, error, result
         )
 
+    def _release_outbox_lock(self, *_args) -> None:
+        lock, self._outbox_lock = self._outbox_lock, None
+        if lock is not None:
+            lock.release()
+
     def _on_outbox_item_saved_as_draft(self) -> bool:
         self._outbox_queue_id = None
+        self._release_outbox_lock()
         if self._on_outbox_changed is not None:
             self._on_outbox_changed()
         return False
@@ -2750,6 +2776,7 @@ class ComposeWindow(Adw.Window):
             draft_uid=owned.uid if owned else None,
             draft_account_uid=owned.account_uid if owned else None,
             queue_id=self._outbox_queue_id,
+            outbox_lock=self._outbox_lock,
         )
 
         self._set_status("Sending message…")

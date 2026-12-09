@@ -15,6 +15,7 @@ import gi
 gi.require_version("GLib", "2.0")
 from gi.repository import GLib
 
+from .outbox_lock import OUTBOX_ITEM_BUSY, OutboxLock
 from .send_queue import (
     clear_outbound_send_delay,
     clear_outbound_send_error,
@@ -106,17 +107,38 @@ class OutboundSendDelayScheduler:
         return False
 
     def _send_now_worker(self, queue_id: str) -> None:
+        lock = OutboxLock.try_acquire(queue_id)
+        if lock is None:
+            self._notify_send_error_idle(OUTBOX_ITEM_BUSY)
+            return
         try:
-            clear_outbound_send_delay(queue_id)
-            clear_outbound_send_error(queue_id)
-        except FileNotFoundError:
-            return
-        except Exception:
-            log.exception("Could not clear send delay for outbox item %s", queue_id)
-            return
-        self._deliver_worker(queue_id)
+            try:
+                clear_outbound_send_delay(queue_id)
+                clear_outbound_send_error(queue_id)
+            except FileNotFoundError:
+                return
+            except Exception:
+                log.exception(
+                    "Could not clear send delay for outbox item %s", queue_id
+                )
+                return
+            self._deliver_locked(queue_id)
+        finally:
+            lock.release()
 
     def _deliver_worker(self, queue_id: str) -> None:
+        # A composer, a flush or a delete may have the item (#604).
+        lock = OutboxLock.try_acquire(queue_id)
+        if lock is None:
+            log.debug("Outbox item %s is busy; not sending it now", queue_id)
+            return
+        try:
+            self._deliver_locked(queue_id)
+        finally:
+            lock.release()
+
+    def _deliver_locked(self, queue_id: str) -> None:
+        """Send one item; the caller holds its ``OutboxLock``."""
         try:
             message = load_queued_outbound_message(queue_id)
             if is_outbound_parked(message):
@@ -127,7 +149,7 @@ class OutboundSendDelayScheduler:
                 return
             self._mail.begin_outbound_send()
             try:
-                self._mail.deliver_outbound_queue_item(queue_id)
+                self._mail.deliver_outbound_queue_item(queue_id, lock_held=True)
             finally:
                 self._mail.end_outbound_send()
         except FileNotFoundError:

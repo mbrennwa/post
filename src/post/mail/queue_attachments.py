@@ -31,6 +31,8 @@ def write_attachment_sidecars(
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(attachment.data)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(tmp_path, path)
         finally:
             if os.path.exists(tmp_path):
@@ -45,12 +47,27 @@ def write_attachment_sidecars(
     return refs
 
 
+class MissingQueuedAttachment(Exception):
+    """A queued attachment file cannot be read (#604)."""
+
+    def __init__(self, filename: str) -> None:
+        super().__init__(f"Attachment file missing: {filename}")
+        self.filename = filename
+
+
 def load_attachment_sidecars(
     base_dir: str,
     queue_id: str,
     refs: Sequence[Mapping[str, Any]] | None,
+    *,
+    strict: bool = False,
 ) -> list[ComposeAttachment]:
-    """Load attachments previously written by :func:`write_attachment_sidecars`."""
+    """Load attachments previously written by :func:`write_attachment_sidecars`.
+
+    An unreadable file is skipped, unless *strict*: sending must not leave an
+    attachment out without telling anyone, so it raises
+    :class:`MissingQueuedAttachment` instead.
+    """
     if not refs:
         return []
     directory = os.path.join(base_dir, queue_id)
@@ -58,12 +75,20 @@ def load_attachment_sidecars(
     for ref in refs:
         rel_path = ref.get("path")
         if not rel_path:
+            if strict:
+                raise MissingQueuedAttachment(
+                    str(ref.get("filename") or "attachment")
+                )
             continue
         path = os.path.join(directory, str(rel_path))
         try:
             with open(path, "rb") as handle:
                 data = handle.read()
         except OSError:
+            if strict:
+                raise MissingQueuedAttachment(
+                    str(ref.get("filename") or "attachment")
+                ) from None
             continue
         loaded.append(
             ComposeAttachment(

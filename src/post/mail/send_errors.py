@@ -91,6 +91,25 @@ class SendDeferred(SendQueued):
         self.reason = reason
 
 
+class SendTimedOut(SendQueued):
+    """The server did not finish in time; the message stays in Outbox (#604)."""
+
+
+class OutboxItemBusy(SendQueued):
+    """Another sender or an open composer has this Outbox item (#604)."""
+
+
+class AttachmentMissing(SendError):
+    """A queued attachment file is gone, so the message is held (#604)."""
+
+    def __init__(self, filename: str) -> None:
+        super().__init__(
+            f"The attachment {filename!r} is missing, so the message was not "
+            "sent. Edit the message and attach the file again."
+        )
+        self.filename = filename
+
+
 class SendRejected(SendError):
     """The server refused the message.
 
@@ -176,6 +195,18 @@ def postponed_too_long_error(deferred: SendDeferred) -> SendRejected:
     return SendRejected(
         f"The mail server postponed {deferred.target} for more than a day: "
         f"{reason}."
+    )
+
+
+# Sends that run out of time this many times in a row are held (#604).
+TIMEOUT_RETRY_LIMIT = 5
+
+
+def timed_out_too_often_error(count: int) -> SendRejected:
+    """The error that holds a message whose sends keep running out of time."""
+    return SendRejected(
+        f"Sending took too long {count} times in a row, so the message is "
+        "held in Outbox. Check your connection, then send it again."
     )
 
 
