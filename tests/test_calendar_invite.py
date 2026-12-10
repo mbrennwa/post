@@ -310,6 +310,90 @@ class MeetingUrlTests(unittest.TestCase):
         self.assertTrue(is_join_url(_TEAMS_JOIN_URL))
 
 
+class JoinUrlOnlyTests(unittest.TestCase):
+    """A link-only invite needs a real join URL, not any conferencing link (#585)."""
+
+    _CHANNEL = "https://teams.microsoft.com/l/channel/19%3Aabc%40thread.tacv2/General"
+
+    def test_teams_channel_link_is_not_an_invite(self) -> None:
+        self.assertIsNone(
+            merge_invite_details(
+                subject="Announcement",
+                body_plain=f"Please read the news in our channel: {self._CHANNEL}",
+            )
+        )
+        self.assertIsNone(
+            merge_invite_details(
+                subject="Announcement",
+                body_html=f'<p>See <a href="{self._CHANNEL}">the channel</a></p>',
+            )
+        )
+
+    def test_later_join_link_is_found_after_a_channel_link(self) -> None:
+        invite = merge_invite_details(
+            subject="Weekly",
+            body_plain=f"Channel: {self._CHANNEL}\nJoin: {_TEAMS_MEET_URL}",
+        )
+        assert invite is not None
+        self.assertEqual(invite["meeting_url"], _TEAMS_MEET_URL)
+
+    def test_later_join_link_in_html_is_found_after_a_channel_link(self) -> None:
+        html = (
+            f'<a href="{self._CHANNEL}">channel</a> '
+            f'<a href="{_TEAMS_MEET_URL}">join</a>'
+        )
+        invite = merge_invite_details(subject="Weekly", body_html=html)
+        assert invite is not None
+        self.assertEqual(invite["meeting_url"], _TEAMS_MEET_URL)
+
+    def test_ics_invite_body_fallback_skips_a_non_join_link(self) -> None:
+        invite = merge_invite_details(
+            subject="Planning",
+            ics_text="""BEGIN:VCALENDAR
+BEGIN:VEVENT
+SUMMARY:Planning
+DTSTART:20260102T090000Z
+DTEND:20260102T100000Z
+END:VEVENT
+END:VCALENDAR
+""",
+            body_plain=f"Notes are in {self._CHANNEL}",
+        )
+        assert invite is not None
+        self.assertFalse(invite.get("meeting_url"))
+
+    def test_help_and_marketing_pages_are_not_join_urls(self) -> None:
+        for url in (
+            "https://zoom.us/",
+            "https://zoom.us/support/download",
+            "https://support.zoom.us/hc/en-us/articles/201362193",
+            "https://www.webex.com/downloads.html",
+            "https://www.webex.com/",
+            "https://meet.google.com/landing",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(is_join_url(url))
+        self.assertIsNone(
+            merge_invite_details(
+                subject="Tips", body_plain="Get Zoom: https://zoom.us/download"
+            )
+        )
+
+    def test_real_join_urls_still_count(self) -> None:
+        for url in (
+            "https://zoom.us/j/123456789?pwd=abc",
+            "https://us02web.zoom.us/j/123456789",
+            "https://meet.google.com/abc-defg-hij",
+            "https://acme.webex.com/acme/j.php?MTID=m123",
+            "https://meet.jit.si/MyRoom",
+            "https://www.gotomeeting.com/join/123456789",
+            _TEAMS_MEET_URL,
+            _TEAMS_JOIN_URL,
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(is_join_url(url))
+
+
 class MergeInviteDetailsTests(unittest.TestCase):
     def test_meeting_link_only_has_no_guessed_times(self) -> None:
         invite = merge_invite_details(
