@@ -145,6 +145,63 @@ class OperationQueueTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertEqual(count_queued_operations(), 2)
 
+    @staticmethod
+    def _seen_op(seen: bool, uids: list[str], folder: str = "INBOX") -> QueuedOperation:
+        return QueuedOperation(
+            op_type="set_seen",
+            account_uid="acct-1",
+            folder_name=folder,
+            message_uids=uids,
+            seen=seen,
+        )
+
+    def test_coalesce_keeps_read_unread_read_in_order(self) -> None:
+        """Merging across an opposite op would end with the message unread (#605)."""
+        from post.mail.operation_queue import coalesce_or_enqueue_operation
+
+        coalesce_or_enqueue_operation(self._seen_op(True, ["1"]))
+        coalesce_or_enqueue_operation(self._seen_op(False, ["1"]))
+        coalesce_or_enqueue_operation(self._seen_op(True, ["1"]))
+
+        steps = [(op.seen, op.message_uids) for _id, op in list_queued_operations()]
+        self.assertEqual(steps, [(True, ["1"]), (False, ["1"]), (True, ["1"])])
+
+    def test_coalesce_still_merges_when_the_newer_op_is_for_other_messages(
+        self,
+    ) -> None:
+        from post.mail.operation_queue import coalesce_or_enqueue_operation
+
+        first = coalesce_or_enqueue_operation(self._seen_op(True, ["1"]))
+        coalesce_or_enqueue_operation(self._seen_op(False, ["2"]))
+        merged = coalesce_or_enqueue_operation(self._seen_op(True, ["3"]))
+
+        self.assertEqual(first, merged)
+        steps = [(op.seen, op.message_uids) for _id, op in list_queued_operations()]
+        self.assertEqual(steps, [(True, ["1", "3"]), (False, ["2"])])
+
+    def test_coalesce_still_merges_when_the_newer_op_is_in_another_folder(
+        self,
+    ) -> None:
+        from post.mail.operation_queue import coalesce_or_enqueue_operation
+
+        first = coalesce_or_enqueue_operation(self._seen_op(True, ["1"]))
+        coalesce_or_enqueue_operation(self._seen_op(False, ["1"], folder="Archive"))
+        merged = coalesce_or_enqueue_operation(self._seen_op(True, ["2"]))
+
+        self.assertEqual(first, merged)
+
+    def test_coalesce_does_not_pass_an_in_flight_op_on_the_same_message(self) -> None:
+        from post.mail.operation_queue import coalesce_or_enqueue_operation
+
+        older = coalesce_or_enqueue_operation(self._seen_op(True, ["1"]))
+        in_flight = coalesce_or_enqueue_operation(self._seen_op(False, ["1"]))
+        newest = coalesce_or_enqueue_operation(
+            self._seen_op(True, ["1"]), skip_ids={in_flight}
+        )
+
+        self.assertNotIn(newest, (older, in_flight))
+        self.assertEqual(count_queued_operations(), 3)
+
     def test_remove_uids_from_queued_operations(self) -> None:
         from post.mail.operation_queue import (
             acquire_flush_lease,
