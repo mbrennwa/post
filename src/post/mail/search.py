@@ -23,6 +23,8 @@ SearchCompleteCallback = Callable[[tuple[list[dict], int, int, str]], None]
 SearchErrorCallback = Callable[[BaseException], None]
 # Some folders failed but others returned hits. Argument: user-facing summary.
 SearchPartialFailureCallback = Callable[[str], None]
+# A search ran over a local view known to be incomplete (#621).
+SearchIncompleteViewCallback = Callable[[str], None]
 
 
 @dataclass(frozen=True)

@@ -273,6 +273,7 @@ from .search import (
     SearchErrorCallback,
     SearchFilterProgress,
     SearchMatchCallback,
+    SearchIncompleteViewCallback,
     SearchPartialFailureCallback,
     SearchProgressCallback,
     SEARCH_MATCH_BATCH_SIZE,
@@ -8289,16 +8290,26 @@ class MailService:
         on_progress: SearchProgressCallback | None = None,
         on_matches: SearchMatchCallback | None = None,
         part: str = "all",
+        coverage: dict[str, int] | None = None,
     ) -> tuple[list[dict], int, FolderIndexSource]:
-        """Search this folder's Camel summary. The summary is the only UID set."""
+        """Search this folder's Camel summary. The summary is the only UID set.
+
+        ``coverage`` receives ``summary_count``: how many messages the local
+        summary held, so the caller can tell a search over an incomplete local
+        view from a search with no hits (#621).
+        """
         if cancellable.is_cancelled():
             return [], 0, "local"
         folder = self._open_folder_unlocked(
             account_uid, folder_name, allow_online=False
         )
         if folder is None:
+            if coverage is not None:
+                coverage["summary_count"] = 0
             return [], 0, "local"
         uids = [str(uid) for uid in folder_get_uids(folder) if uid]
+        if coverage is not None:
+            coverage["summary_count"] = len(uids)
         unread = folder_get_unread_count(folder)
         expression = query_to_sexp_part(query, part)
         if not expression:
@@ -8368,9 +8379,17 @@ class MailService:
         on_progress: SearchProgressCallback | None = None,
         on_matches: SearchMatchCallback | None = None,
         part: str = "all",
-    ) -> tuple[list[dict], int, int, FolderIndexSource]:
+        with_coverage: bool = False,
+    ) -> tuple:
+        """Search one folder. ``with_coverage`` appends the local summary size.
+
+        The default result is ``(messages, unread, total, source)``. With
+        ``with_coverage`` a fifth item is the number of messages the local
+        summary held when it was searched (#621).
+        """
         cancellable = self._begin_folder_search_unlocked()
         self._register_helper_op_cancellable(cancellable)
+        coverage: dict[str, int] = {}
         try:
             with search_trace_timer(
                 "search_folder",
@@ -8386,10 +8405,16 @@ class MailService:
                     on_progress=on_progress,
                     on_matches=on_matches,
                     part=part,
+                    coverage=coverage,
+                )
+                extra = (
+                    (int(coverage.get("summary_count", -1)),)
+                    if with_coverage
+                    else ()
                 )
                 if cancellable.is_cancelled():
-                    return [], unread, 0, source
-                return filtered, unread, len(filtered), source
+                    return ([], unread, 0, source, *extra)
+                return (filtered, unread, len(filtered), source, *extra)
         finally:
             self._clear_helper_op_cancellable(cancellable)
             self._end_folder_search_unlocked(cancellable)
@@ -8707,6 +8732,32 @@ class MailService:
                 )
         return jobs
 
+    def _known_server_total(self, account_uid: str, folder_name: str) -> int:
+        """Best known server message count, or -1. Takes no service lock."""
+        if is_heavy_folder_name(folder_name):
+            cached = folder_status_cache.load(account_uid, folder_name)
+            return cached[1] if cached is not None else -1
+        for folder in self._folder_tree_cache.get(account_uid) or []:
+            if folder.get("full_name") == folder_name:
+                try:
+                    return int(folder.get("total", -1))
+                except (TypeError, ValueError):
+                    return -1
+        return -1
+
+    def _local_view_incomplete(
+        self, account_uid: str, folder_name: str, summary_count: int
+    ) -> bool:
+        try:
+            return folder_status_cache.local_view_incomplete(
+                folder_name,
+                summary_count,
+                self._known_server_total(account_uid, folder_name),
+            )
+        except Exception:
+            log.debug("Could not judge search coverage", exc_info=True)
+            return False
+
     def _start_helper_search(
         self,
         account_uids: list[str],
@@ -8718,6 +8769,7 @@ class MailService:
         on_complete: SearchCompleteCallback | None = None,
         on_error: SearchErrorCallback | None = None,
         on_partial_failure: SearchPartialFailureCallback | None = None,
+        on_incomplete_view: SearchIncompleteViewCallback | None = None,
     ) -> None:
         """Run Camel folder search in each account helper and stream hits.
 
@@ -8725,6 +8777,11 @@ class MailService:
         every call failed, ``on_error`` gets the first failure and
         ``on_complete`` is not called. If only some failed, their hits are
         kept, ``on_partial_failure`` is told, and ``on_complete`` runs.
+
+        A search only sees the helper's local summary. When a folder's summary
+        is clearly smaller than the known server total (or an Archive-like
+        folder has nothing local), ``on_incomplete_view`` gets a note before
+        ``on_complete`` so "no results" is not read as "nothing there" (#621).
         """
         terms = self._search_terms_payload(query)
 
@@ -8761,17 +8818,24 @@ class MailService:
             matched: list[dict] = []
             seen: set[tuple[str, str, str]] = set()
             calls_ok = 0
+            incomplete_labels: list[str] = []
             folders_total = len(jobs)
             for index, (job_account, job_folder, folder_label) in enumerate(
                 jobs, start=1
             ):
+                summary_count: int | None = None
                 for part in parts:
                     try:
                         result = self._camel_helper_call(
                             "search_folder_messages",
                             job_account,
                             [job_account, job_folder],
-                            {"terms": terms, "sync": False, "part": part},
+                            {
+                                "terms": terms,
+                                "sync": False,
+                                "part": part,
+                                "with_coverage": True,
+                            },
                         )
                     except Exception as exc:
                         log.warning(
@@ -8790,6 +8854,12 @@ class MailService:
                         raw_messages = result[0]
                         if isinstance(raw_messages, list):
                             messages = raw_messages
+                        if (
+                            len(result) > 4
+                            and isinstance(result[4], int)
+                            and not isinstance(result[4], bool)
+                        ):
+                            summary_count = result[4]
                     annotated = []
                     for message in messages:
                         if not isinstance(message, dict):
@@ -8811,6 +8881,10 @@ class MailService:
                     if annotated and on_matches is not None:
                         on_matches(annotated)
                     matched.extend(annotated)
+                if summary_count is not None and self._local_view_incomplete(
+                    job_account, job_folder, summary_count
+                ):
+                    incomplete_labels.append(folder_label)
                 if on_progress is not None:
                     account_label = ""
                     try:
@@ -8839,6 +8913,12 @@ class MailService:
                     f"Search incomplete: {len(failures)} search "
                     f"{'step' if len(failures) == 1 else 'steps'} failed."
                 )
+            if incomplete_labels and on_incomplete_view is not None:
+                on_incomplete_view(
+                    folder_status_cache.incomplete_view_message(
+                        incomplete_labels
+                    )
+                )
             if on_complete is not None:
                 ordered = sort_messages_newest_first(matched)
                 on_complete((ordered, 0, len(ordered), "local"))
@@ -8861,6 +8941,7 @@ class MailService:
         on_complete: SearchCompleteCallback | None = None,
         on_error: SearchErrorCallback | None = None,
         on_partial_failure: SearchPartialFailureCallback | None = None,
+        on_incomplete_view: SearchIncompleteViewCallback | None = None,
     ) -> None:
         if camel_helpers_enabled():
             self._start_helper_search(
@@ -8871,6 +8952,7 @@ class MailService:
                 on_complete=on_complete,
                 on_error=on_error,
                 on_partial_failure=on_partial_failure,
+                on_incomplete_view=on_incomplete_view,
             )
             return
         if is_mail_io_thread():
@@ -8892,6 +8974,7 @@ class MailService:
             on_complete=on_complete,
             on_error=on_error,
             on_partial_failure=on_partial_failure,
+            on_incomplete_view=on_incomplete_view,
         )
 
     def start_search_account_messages(
@@ -8904,6 +8987,7 @@ class MailService:
         on_complete: SearchCompleteCallback | None = None,
         on_error: SearchErrorCallback | None = None,
         on_partial_failure: SearchPartialFailureCallback | None = None,
+        on_incomplete_view: SearchIncompleteViewCallback | None = None,
     ) -> None:
         if camel_helpers_enabled():
             self._start_helper_search(
@@ -8914,6 +8998,7 @@ class MailService:
                 on_complete=on_complete,
                 on_error=on_error,
                 on_partial_failure=on_partial_failure,
+                on_incomplete_view=on_incomplete_view,
             )
             return
         if is_mail_io_thread():
@@ -8936,6 +9021,7 @@ class MailService:
             on_complete=on_complete,
             on_error=on_error,
             on_partial_failure=on_partial_failure,
+            on_incomplete_view=on_incomplete_view,
         )
 
     def start_search_folder_messages(
@@ -8949,6 +9035,7 @@ class MailService:
         on_complete: SearchCompleteCallback | None = None,
         on_error: SearchErrorCallback | None = None,
         on_partial_failure: SearchPartialFailureCallback | None = None,
+        on_incomplete_view: SearchIncompleteViewCallback | None = None,
     ) -> None:
         if camel_helpers_enabled():
             self._start_helper_search(
@@ -8960,6 +9047,7 @@ class MailService:
                 on_complete=on_complete,
                 on_error=on_error,
                 on_partial_failure=on_partial_failure,
+                on_incomplete_view=on_incomplete_view,
             )
             return
         if is_mail_io_thread():
@@ -8987,6 +9075,7 @@ class MailService:
             on_complete=on_complete,
             on_error=on_error,
             on_partial_failure=on_partial_failure,
+            on_incomplete_view=on_incomplete_view,
         )
 
     def _search_all_messages_unlocked(
@@ -9090,7 +9179,8 @@ class MailService:
         part: str = "all",
         on_progress: SearchProgressCallback | None = None,
         on_matches: SearchMatchCallback | None = None,
-    ) -> tuple[list[dict], int, int, FolderIndexSource]:
+        with_coverage: bool = False,
+    ) -> tuple:
         parsed = self._coerce_search_query(query, terms)
         if is_mail_io_thread():
             return self._search_folder_messages_unlocked(
@@ -9101,6 +9191,7 @@ class MailService:
                 on_progress=on_progress,
                 on_matches=on_matches,
                 part=part,
+                with_coverage=with_coverage,
             )
         return get_mail_io_thread().run_sync(
             self._search_folder_messages_unlocked,
@@ -9111,6 +9202,7 @@ class MailService:
             on_progress=on_progress,
             on_matches=on_matches,
             part=part,
+            with_coverage=with_coverage,
         )
 
     def list_messages_with_stats(

@@ -419,6 +419,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._pre_search_folder: tuple[str, str] | None = None
         self._search_progress_last_ui_time = 0
         self._search_results_streamed = False
+        # Set when a search ran over a local view that is not fully downloaded (#621).
+        self._search_incomplete_note: str | None = None
         self._status_progress_pulse_id: int | None = None
         # Search progress owns both the status label and the bar (#476).
         self._search_progress_active = False
@@ -6084,6 +6086,8 @@ class MainWindow(Adw.ApplicationWindow):
             if source_label:
                 parts.append(source_label)
             parts.append(MESSAGE_LIST_SYNC_STATUS)
+        if self._search_query is not None and self._search_incomplete_note:
+            parts.append(self._search_incomplete_note)
         return " · ".join(parts)
 
     def _with_load_status_detail(self, text: str) -> str:
@@ -6151,6 +6155,9 @@ class MainWindow(Adw.ApplicationWindow):
         def on_partial_failure(message: str) -> None:
             GLib.idle_add(self._on_search_partial_failure, load_id, message)
 
+        def on_incomplete_view(message: str) -> None:
+            GLib.idle_add(self._on_search_incomplete_view, load_id, message)
+
         self._stop_heavy_index_for_search(account_uid, folder_name, scope)
         kwargs = {
             "on_progress": on_progress,
@@ -6158,6 +6165,7 @@ class MainWindow(Adw.ApplicationWindow):
             "on_complete": on_complete,
             "on_error": on_error,
             "on_partial_failure": on_partial_failure,
+            "on_incomplete_view": on_incomplete_view,
         }
         if scope.kind == SEARCH_SCOPE_ALL:
             self._mail.start_search_all_messages(query, **kwargs)
@@ -6231,6 +6239,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._messages_load_generation += 1
         load_id = self._messages_load_generation
         self._messages_load_expects_search = self._search_query is not None
+        self._search_incomplete_note = None
         self._heavy_bind_catchup_load_id = None
         self._heavy_pipeline_id = None
 
@@ -6779,6 +6788,20 @@ class MainWindow(Adw.ApplicationWindow):
         show_error_toast(self, message)
         return False
 
+    def _on_search_incomplete_view(self, load_id: int, message: str) -> bool:
+        """The local view was incomplete: keep a note beside the results (#621).
+
+        The note goes into the status line and, with no hits, under "No
+        Matches". It arrives before the search completes, so the final status
+        update picks it up.
+        """
+        if load_id != self._messages_load_generation:
+            return False
+        if self._search_query is None:
+            return False
+        self._search_incomplete_note = message
+        return False
+
     def _stop_superseded_message_loading(self, load_id: int) -> bool:
         if load_id >= self._messages_load_generation:
             return False
@@ -6979,9 +7002,10 @@ class MainWindow(Adw.ApplicationWindow):
                 if is_post_outbox_folder(folder_name):
                     self._message_empty_label.set_label("No Queued Messages")
                 elif self._search_query is not None:
-                    self._message_empty_label.set_label(
-                        self._search_empty_label(folder_label)
-                    )
+                    empty_text = self._search_empty_label(folder_label)
+                    if self._search_incomplete_note:
+                        empty_text = f"{empty_text}\n{self._search_incomplete_note}"
+                    self._message_empty_label.set_label(empty_text)
                 else:
                     self._message_empty_label.set_label(
                         f"No Messages in {folder_label}"
