@@ -331,6 +331,13 @@ _TRANSFER_POST_TIMEOUT_SECONDS = 30
 # Per-folder refresh_info_sync / store FolderInfo REFRESH for sidebar counts
 # must not pin a Camel worker forever (#197, #210).
 _FOLDER_STATS_TIMEOUT_SECONDS = 15
+# A send whose copy the server files in Sent leaves the local Sent summary
+# behind. Refresh it twice: the server may take a few seconds to file the copy
+# (#622).
+_SENT_REFRESH_DELAYS_SECONDS = (10.0, 60.0)
+_SENT_REFRESH_TIMEOUT_SECONDS = 30
+# Refreshes of one folder closer together than this are folded into one.
+_SENT_REFRESH_MIN_GAP_SECONDS = 5.0
 # Bound get_message_sync so revoked GOA tokens cannot leave the reader hung (#341).
 _MESSAGE_READ_TIMEOUT_SECONDS = 30
 # Helper cancel scopes / op kinds (#537). Reads register as ``read`` so that
@@ -1182,6 +1189,12 @@ class MailService:
     )
     _open_folders_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False
+    )
+    # When this process last finished refreshing a folder's Camel summary from
+    # the server (wall-clock seconds). Missing means not refreshed since this
+    # process started (#622).
+    _folder_refreshed_at: dict[tuple[str, str], float] = field(
+        default_factory=dict, init=False, repr=False
     )
     # UI-side count of interactive helper RPCs waiting on or holding _serial (#482).
     _helper_interactive_pending: int = field(default=0, init=False, repr=False)
@@ -5175,6 +5188,10 @@ class MailService:
                 "Failed to save a copy to Sent for account %s", account_uid
             )
             stored = False
+        if server_saved_copy:
+            # The server filed its own copy. This process only learns of it
+            # when the Sent summary is refreshed (#622).
+            self._schedule_sent_refresh_after_send(account_uid)
         if queue_id and not stored:
             try:
                 set_outbound_sent_copy_error(queue_id, SENT_COPY_NOT_SAVED)
@@ -5879,6 +5896,81 @@ class MailService:
             log.debug("Failed to refresh Sent folder after append", exc_info=True)
         self._invalidate_folder_index(account_uid, folder_name)
         return True
+
+    def folder_refreshed_at(
+        self, account_uid: str, folder_name: str
+    ) -> float | None:
+        """Wall-clock time this process last refreshed the folder, if it did (#622)."""
+        return self._folder_refreshed_at.get((account_uid, folder_name))
+
+    def _note_folder_refreshed(self, account_uid: str, folder_name: str) -> None:
+        self._folder_refreshed_at[(account_uid, folder_name)] = time.time()
+
+    def _server_sent_folder_name_unlocked(self, account_uid: str) -> str | None:
+        """The folder the account's server files sent mail in, by role."""
+        with self._lock:
+            cached = self._folder_tree_cache.get(account_uid) or []
+        sent_info = find_sent_folder(cached, allow_name_fallback=False)
+        if sent_info is None:
+            sent_info = find_sent_folder(self._list_folders_unlocked(account_uid))
+        return sent_info["full_name"] if sent_info is not None else None
+
+    def _schedule_sent_refresh_after_send(self, account_uid: str) -> None:
+        """Refresh the server's Sent folder soon after a send it filed itself.
+
+        Never blocks the send and never fails it: the Outbox item is already
+        done (#604). The refresh runs later as preemptible background work.
+        """
+        for delay in _SENT_REFRESH_DELAYS_SECONDS:
+            timer = threading.Timer(
+                delay, self._queue_sent_refresh, args=(account_uid,)
+            )
+            timer.daemon = True
+            timer.start()
+
+    def _queue_sent_refresh(self, account_uid: str) -> None:
+        try:
+            get_mail_io_thread().submit_background(
+                self._refresh_server_sent_folder, account_uid
+            )
+        except Exception:
+            log.debug("Could not queue the Sent refresh", exc_info=True)
+
+    def _refresh_server_sent_folder(self, account_uid: str) -> None:
+        """Pull messages the server filed in Sent into the local summary (#622)."""
+        try:
+            if not self._network_available:
+                return
+            folder_name = self._server_sent_folder_name_unlocked(account_uid)
+            if not folder_name:
+                return
+            last = self._folder_refreshed_at.get((account_uid, folder_name))
+            if (
+                last is not None
+                and time.time() - last < _SENT_REFRESH_MIN_GAP_SECONDS
+            ):
+                return
+            folder = self._open_folder_unlocked(
+                account_uid, folder_name, allow_online=False
+            )
+            if folder is None:
+                return
+            with self._best_effort_scope(
+                _SENT_REFRESH_TIMEOUT_SECONDS
+            ) as cancellable:
+                folder.refresh_info_sync(cancellable)
+            self._note_folder_refreshed(account_uid, folder_name)
+            self._invalidate_folder_index(account_uid, folder_name)
+        except GLib.Error as exc:
+            log.info(
+                "Sent refresh after send did not finish for %s: %s",
+                account_uid,
+                exc.message,
+            )
+        except Exception:
+            log.info(
+                "Sent refresh after send failed for %s", account_uid, exc_info=True
+            )
 
     def _drafts_folder_name_unlocked(
         self,
@@ -7537,6 +7629,7 @@ class MailService:
                 raise ValueError(f"Folder not found: {folder_name}")
             try:
                 folder.refresh_info_sync(cancellable)
+                self._note_folder_refreshed(account_uid, folder_name)
             except GLib.Error as exc:
                 if exc.matches(
                     Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED
@@ -10434,6 +10527,7 @@ class MailService:
                     uids_before = set(folder_get_uids(folder))
                     folder.refresh_info_sync(cancellable)
                     refresh_ok = True
+                    self._note_folder_refreshed(account_uid, folder_name)
                 except GLib.Error as refresh_exc:
                     if refresh_exc.matches(
                         Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED
