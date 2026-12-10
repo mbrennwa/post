@@ -641,7 +641,7 @@ def find_meeting_url(text: str | None, *, join_only: bool = False) -> str | None
     if not text:
         return None
     for url in iter_meeting_urls(text, join_only=join_only):
-        return unquote(url) if "%" in url else url
+        return url
     return None
 
 

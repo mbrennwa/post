@@ -310,6 +310,33 @@ class MeetingUrlTests(unittest.TestCase):
         self.assertTrue(is_join_url(_TEAMS_JOIN_URL))
 
 
+class MeetingUrlUnchangedTests(unittest.TestCase):
+    """Found meeting links are returned exactly as written (#611)."""
+
+    def test_percent_escapes_are_kept(self) -> None:
+        url = (
+            "https://teams.microsoft.com/l/meetup-join/"
+            "19%3ameeting_abc%40thread.v2/0?context=%7b%22Tid%22%3a%22x%22%7d"
+        )
+        self.assertEqual(find_meeting_url(f"Join: {url}"), url)
+        self.assertEqual(
+            find_meeting_url_in_html(f'<a href="{url}">join</a>'), url
+        )
+
+    def test_rewritten_link_keeps_its_encoded_target(self) -> None:
+        url = (
+            "https://example.safelinks.test/?url="
+            "https%3A%2F%2Fzoom.us%2Fj%2F123%3Fpwd%3Dabc&data=05"
+        )
+        self.assertEqual(find_meeting_url(f"<{url}>"), url)
+
+    def test_link_only_invite_keeps_the_url_unchanged(self) -> None:
+        url = "https://meet.google.com/abc-defg-hij?authuser=0&hs=%3D"
+        invite = merge_invite_details(subject="Sync", body_plain=f"Join {url}")
+        assert invite is not None
+        self.assertEqual(invite["meeting_url"], url)
+
+
 class JoinUrlOnlyTests(unittest.TestCase):
     """A link-only invite needs a real join URL, not any conferencing link (#585)."""
 
