@@ -28,27 +28,155 @@ _CALENDAR_MIME_TYPES = frozenset(
     }
 )
 
-# Small Windows Outlook TZID → IANA map (common European / US names).
+# Windows (Outlook / Exchange) time zone names → IANA zones, after the CLDR
+# ``windowsZones`` primary mapping. Keys are matched case-insensitively.
 _WINDOWS_TZID_ALIASES: dict[str, str] = {
+    "Dateline Standard Time": "Etc/GMT+12",
+    "UTC-11": "Etc/GMT+11",
+    "Aleutian Standard Time": "America/Adak",
+    "Hawaiian Standard Time": "Pacific/Honolulu",
+    "Marquesas Standard Time": "Pacific/Marquesas",
+    "Alaskan Standard Time": "America/Anchorage",
+    "UTC-09": "Etc/GMT+9",
+    "Pacific Standard Time (Mexico)": "America/Tijuana",
+    "UTC-08": "Etc/GMT+8",
+    "Pacific Standard Time": "America/Los_Angeles",
+    "US Mountain Standard Time": "America/Phoenix",
+    "Mountain Standard Time (Mexico)": "America/Mazatlan",
+    "Mexico Standard Time 2": "America/Chihuahua",
+    "Mountain Standard Time": "America/Denver",
+    "Yukon Standard Time": "America/Whitehorse",
+    "Central America Standard Time": "America/Guatemala",
+    "Central Standard Time": "America/Chicago",
+    "Easter Island Standard Time": "Pacific/Easter",
+    "Central Standard Time (Mexico)": "America/Mexico_City",
+    "Mexico Standard Time": "America/Mexico_City",
+    "Canada Central Standard Time": "America/Regina",
+    "SA Pacific Standard Time": "America/Bogota",
+    "Eastern Standard Time (Mexico)": "America/Cancun",
+    "Eastern Standard Time": "America/New_York",
+    "Haiti Standard Time": "America/Port-au-Prince",
+    "Cuba Standard Time": "America/Havana",
+    "US Eastern Standard Time": "America/Indiana/Indianapolis",
+    "Turks And Caicos Standard Time": "America/Grand_Turk",
+    "Paraguay Standard Time": "America/Asuncion",
+    "Atlantic Standard Time": "America/Halifax",
+    "Venezuela Standard Time": "America/Caracas",
+    "Central Brazilian Standard Time": "America/Cuiaba",
+    "SA Western Standard Time": "America/La_Paz",
+    "Pacific SA Standard Time": "America/Santiago",
+    "Newfoundland Standard Time": "America/St_Johns",
+    "Tocantins Standard Time": "America/Araguaina",
+    "E. South America Standard Time": "America/Sao_Paulo",
+    "SA Eastern Standard Time": "America/Cayenne",
+    "Argentina Standard Time": "America/Argentina/Buenos_Aires",
+    "Greenland Standard Time": "America/Nuuk",
+    "Montevideo Standard Time": "America/Montevideo",
+    "Magallanes Standard Time": "America/Punta_Arenas",
+    "Saint Pierre Standard Time": "America/Miquelon",
+    "Bahia Standard Time": "America/Bahia",
+    "UTC-02": "Etc/GMT+2",
+    "Mid-Atlantic Standard Time": "Atlantic/South_Georgia",
+    "Azores Standard Time": "Atlantic/Azores",
+    "Cape Verde Standard Time": "Atlantic/Cape_Verde",
     "UTC": "UTC",
     "GMT Standard Time": "Europe/London",
     "Greenwich Standard Time": "Atlantic/Reykjavik",
+    "Sao Tome Standard Time": "Africa/Sao_Tome",
+    "Morocco Standard Time": "Africa/Casablanca",
     "W. Europe Standard Time": "Europe/Berlin",
     "Central Europe Standard Time": "Europe/Budapest",
-    "Central European Standard Time": "Europe/Warsaw",
     "Romance Standard Time": "Europe/Paris",
+    "Central European Standard Time": "Europe/Warsaw",
+    "W. Central Africa Standard Time": "Africa/Lagos",
     "GTB Standard Time": "Europe/Bucharest",
-    "FLE Standard Time": "Europe/Helsinki",
+    "Middle East Standard Time": "Asia/Beirut",
+    "Egypt Standard Time": "Africa/Cairo",
     "E. Europe Standard Time": "Europe/Chisinau",
-    "Eastern Standard Time": "America/New_York",
-    "Central Standard Time": "America/Chicago",
-    "Mountain Standard Time": "America/Denver",
-    "Pacific Standard Time": "America/Los_Angeles",
-    "US Eastern Standard Time": "America/Indianapolis",
-    "US Mountain Standard Time": "America/Phoenix",
-    "Tokyo Standard Time": "Asia/Tokyo",
-    "China Standard Time": "Asia/Shanghai",
+    "West Bank Standard Time": "Asia/Hebron",
+    "South Africa Standard Time": "Africa/Johannesburg",
+    "FLE Standard Time": "Europe/Kyiv",
+    "Israel Standard Time": "Asia/Jerusalem",
+    "South Sudan Standard Time": "Africa/Juba",
+    "Kaliningrad Standard Time": "Europe/Kaliningrad",
+    "Sudan Standard Time": "Africa/Khartoum",
+    "Libya Standard Time": "Africa/Tripoli",
+    "Namibia Standard Time": "Africa/Windhoek",
+    "Jordan Standard Time": "Asia/Amman",
+    "Arabic Standard Time": "Asia/Baghdad",
+    "Syria Standard Time": "Asia/Damascus",
+    "Turkey Standard Time": "Europe/Istanbul",
+    "Arab Standard Time": "Asia/Riyadh",
+    "Belarus Standard Time": "Europe/Minsk",
+    "Russian Standard Time": "Europe/Moscow",
+    "E. Africa Standard Time": "Africa/Nairobi",
+    "Volgograd Standard Time": "Europe/Volgograd",
+    "Iran Standard Time": "Asia/Tehran",
+    "Arabian Standard Time": "Asia/Dubai",
+    "Astrakhan Standard Time": "Europe/Astrakhan",
+    "Azerbaijan Standard Time": "Asia/Baku",
+    "Russia Time Zone 3": "Europe/Samara",
+    "Mauritius Standard Time": "Indian/Mauritius",
+    "Saratov Standard Time": "Europe/Saratov",
+    "Georgian Standard Time": "Asia/Tbilisi",
+    "Caucasus Standard Time": "Asia/Yerevan",
+    "Afghanistan Standard Time": "Asia/Kabul",
+    "West Asia Standard Time": "Asia/Tashkent",
+    "Ekaterinburg Standard Time": "Asia/Yekaterinburg",
+    "Pakistan Standard Time": "Asia/Karachi",
+    "Qyzylorda Standard Time": "Asia/Qyzylorda",
     "India Standard Time": "Asia/Kolkata",
+    "Sri Lanka Standard Time": "Asia/Colombo",
+    "Nepal Standard Time": "Asia/Kathmandu",
+    "Central Asia Standard Time": "Asia/Almaty",
+    "Bangladesh Standard Time": "Asia/Dhaka",
+    "Omsk Standard Time": "Asia/Omsk",
+    "Myanmar Standard Time": "Asia/Yangon",
+    "SE Asia Standard Time": "Asia/Bangkok",
+    "Altai Standard Time": "Asia/Barnaul",
+    "W. Mongolia Standard Time": "Asia/Hovd",
+    "North Asia Standard Time": "Asia/Krasnoyarsk",
+    "N. Central Asia Standard Time": "Asia/Novosibirsk",
+    "Tomsk Standard Time": "Asia/Tomsk",
+    "China Standard Time": "Asia/Shanghai",
+    "North Asia East Standard Time": "Asia/Irkutsk",
+    "Singapore Standard Time": "Asia/Singapore",
+    "W. Australia Standard Time": "Australia/Perth",
+    "Taipei Standard Time": "Asia/Taipei",
+    "Ulaanbaatar Standard Time": "Asia/Ulaanbaatar",
+    "Aus Central W. Standard Time": "Australia/Eucla",
+    "Transbaikal Standard Time": "Asia/Chita",
+    "Tokyo Standard Time": "Asia/Tokyo",
+    "North Korea Standard Time": "Asia/Pyongyang",
+    "Korea Standard Time": "Asia/Seoul",
+    "Yakutsk Standard Time": "Asia/Yakutsk",
+    "Cen. Australia Standard Time": "Australia/Adelaide",
+    "AUS Central Standard Time": "Australia/Darwin",
+    "E. Australia Standard Time": "Australia/Brisbane",
+    "AUS Eastern Standard Time": "Australia/Sydney",
+    "West Pacific Standard Time": "Pacific/Port_Moresby",
+    "Tasmania Standard Time": "Australia/Hobart",
+    "Vladivostok Standard Time": "Asia/Vladivostok",
+    "Lord Howe Standard Time": "Australia/Lord_Howe",
+    "Bougainville Standard Time": "Pacific/Bougainville",
+    "Russia Time Zone 10": "Asia/Srednekolymsk",
+    "Magadan Standard Time": "Asia/Magadan",
+    "Norfolk Standard Time": "Pacific/Norfolk",
+    "Sakhalin Standard Time": "Asia/Sakhalin",
+    "Central Pacific Standard Time": "Pacific/Guadalcanal",
+    "Russia Time Zone 11": "Asia/Kamchatka",
+    "New Zealand Standard Time": "Pacific/Auckland",
+    "UTC+12": "Etc/GMT-12",
+    "Fiji Standard Time": "Pacific/Fiji",
+    "Kamchatka Standard Time": "Asia/Kamchatka",
+    "Chatham Islands Standard Time": "Pacific/Chatham",
+    "UTC+13": "Etc/GMT-13",
+    "Tonga Standard Time": "Pacific/Tongatapu",
+    "Samoa Standard Time": "Pacific/Apia",
+    "Line Islands Standard Time": "Pacific/Kiritimati",
+}
+_WINDOWS_TZID_LOOKUP: dict[str, str] = {
+    name.lower(): zone for name, zone in _WINDOWS_TZID_ALIASES.items()
 }
 
 _TZID_VENDOR_PREFIXES = (
@@ -115,8 +243,10 @@ _TEAMS_PROP_KEYS = (
 # iTIP methods that are not "add this event" (RSVP / cancel / counter-propose).
 _NON_ADDABLE_ICS_METHODS = frozenset({"REPLY", "CANCEL", "COUNTER"})
 
+# Parameter values may be double-quoted and then may contain ":" and ";"
+# (``TZID="(UTC+01:00) Amsterdam"``), so the parameter part is not just ``[^:]*``.
 _ICS_PROP_RE = re.compile(
-    r"^([A-Z0-9\-]+)((?:;[^:]*)?):(.*)$",
+    r'^([A-Z0-9\-]+)((?:;(?:[^:";]|"[^"]*")*)*):(.*)$',
     re.IGNORECASE,
 )
 
@@ -172,29 +302,354 @@ def _unescape_ics_text(value: str) -> str:
     )
 
 
+def _split_params(params: str) -> list[str]:
+    """Split ``;A=1;B="x;y"`` into ``["A=1", 'B="x;y"']`` (quotes respected)."""
+    parts: list[str] = []
+    current: list[str] = []
+    quoted = False
+    for char in params:
+        if char == '"':
+            quoted = not quoted
+        if char == ";" and not quoted:
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    parts.append("".join(current))
+    return [part.strip() for part in parts if part.strip()]
+
+
 def _extract_tzid(params: str) -> str | None:
-    for part in params.split(";"):
-        part = part.strip()
+    for part in _split_params(params):
         if part.upper().startswith("TZID="):
             return part.split("=", 1)[1].strip().strip('"') or None
     return None
 
 
-def _normalize_tzid(tzid: str) -> str:
-    key = tzid.strip().strip('"')
+def _iana_zone(name: str) -> ZoneInfo | None:
+    if not name:
+        return None
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, KeyError, ValueError, OSError):
+        return None
+
+
+def _zoneinfo_for_tzid(tzid: str) -> ZoneInfo | None:
+    """Zone for a TZID: IANA name first, then the Windows (Outlook) name table.
+
+    Also understands vendor-prefixed IANA names such as
+    ``/mozilla.org/20050126_1/Europe/Berlin``.
+    """
+    key = tzid.strip().strip('"').strip()
     for prefix in _TZID_VENDOR_PREFIXES:
         if key.lower().startswith(prefix.lower()):
             key = key[len(prefix) :]
             break
-    return _WINDOWS_TZID_ALIASES.get(key, key)
+    zone = _iana_zone(key)
+    if zone is not None:
+        return zone
+    alias = _WINDOWS_TZID_LOOKUP.get(key.lower())
+    if alias:
+        zone = _iana_zone(alias)
+        if zone is not None:
+            return zone
+    parts = key.strip("/").split("/")
+    for index in range(1, len(parts) - 1):
+        zone = _iana_zone("/".join(parts[index:]))
+        if zone is not None:
+            return zone
+    return None
 
 
-def _zoneinfo_for_tzid(tzid: str) -> ZoneInfo | None:
-    key = _normalize_tzid(tzid)
-    try:
-        return ZoneInfo(key)
-    except (ZoneInfoNotFoundError, KeyError, ValueError):
+# --- VTIMEZONE (the invite's own zone definition) ---------------------------
+
+_WEEKDAY_CODES = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
+
+
+def _parse_utc_offset(text: str) -> timedelta | None:
+    match = re.fullmatch(r"([+-])(\d{2})(\d{2})(\d{2})?", text.strip())
+    if not match:
         return None
+    delta = timedelta(
+        hours=int(match.group(2)),
+        minutes=int(match.group(3)),
+        seconds=int(match.group(4) or 0),
+    )
+    return -delta if match.group(1) == "-" else delta
+
+
+def _parse_naive_ics_datetime(text: str) -> datetime | None:
+    raw = text.strip().rstrip("Zz")
+    try:
+        return datetime.strptime(raw, "%Y%m%dT%H%M%S")
+    except ValueError:
+        return None
+
+
+def _nth_weekday(year: int, month: int, weekday: int, nth: int) -> date | None:
+    """The *nth* (1-based, negative from the end) *weekday* of a month."""
+    try:
+        if nth > 0:
+            first = date(year, month, 1)
+            day = first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (nth - 1))
+        else:
+            nxt = date(year + (month == 12), month % 12 + 1, 1)
+            last = nxt - timedelta(days=1)
+            day = last - timedelta(days=(last.weekday() - weekday) % 7 + 7 * (-nth - 1))
+    except ValueError:
+        return None
+    return day if day.month == month else None
+
+
+class _Observance:
+    """One STANDARD or DAYLIGHT component of a VTIMEZONE."""
+
+    def __init__(
+        self,
+        offset_from: timedelta,
+        offset_to: timedelta,
+        dtstart: datetime,
+        rrule: dict[str, str] | None,
+        rdates: list[datetime],
+    ) -> None:
+        self.offset_from = offset_from
+        self.offset_to = offset_to
+        self.dtstart = dtstart
+        self.rrule = rrule
+        self.rdates = rdates
+        self.until: datetime | None = None
+        if rrule and rrule.get("UNTIL"):
+            self.until = _parse_naive_ics_datetime(rrule["UNTIL"])
+            if self.until is None:
+                try:
+                    self.until = datetime.strptime(rrule["UNTIL"][:8], "%Y%m%d")
+                except ValueError:
+                    self.until = None
+
+    def years(self, window: range) -> set[int]:
+        years = set(window)
+        if self.until is not None:
+            years.add(self.until.year)
+        return years
+
+    def _yearly(self, year: int) -> list[datetime]:
+        assert self.rrule is not None
+        rule = self.rrule
+        try:
+            interval = max(1, int(rule.get("INTERVAL", "1")))
+        except ValueError:
+            interval = 1
+        if year < self.dtstart.year or (year - self.dtstart.year) % interval:
+            return []
+        try:
+            month = int(rule["BYMONTH"].split(",")[0]) if rule.get("BYMONTH") else self.dtstart.month
+        except ValueError:
+            return []
+        days: list[date] = []
+        if rule.get("BYDAY"):
+            for item in rule["BYDAY"].split(","):
+                match = re.fullmatch(r"([+-]?\d+)?([A-Z]{2})", item.strip().upper())
+                if not match or match.group(2) not in _WEEKDAY_CODES:
+                    continue
+                weekday = _WEEKDAY_CODES[match.group(2)]
+                if match.group(1):
+                    found = _nth_weekday(year, month, weekday, int(match.group(1)))
+                    if found:
+                        days.append(found)
+                else:
+                    for nth in range(1, 6):
+                        found = _nth_weekday(year, month, weekday, nth)
+                        if found:
+                            days.append(found)
+        else:
+            try:
+                if rule.get("BYMONTHDAY"):
+                    mday = int(rule["BYMONTHDAY"].split(",")[0])
+                    if mday < 0:
+                        nxt = date(year + (month == 12), month % 12 + 1, 1)
+                        days.append(nxt + timedelta(days=mday))
+                    else:
+                        days.append(date(year, month, mday))
+                else:
+                    days.append(date(year, month, self.dtstart.day))
+            except ValueError:
+                return []
+        out = []
+        for day in days:
+            moment = datetime.combine(day, self.dtstart.time())
+            if moment >= self.dtstart and (self.until is None or moment <= self.until):
+                out.append(moment)
+        return out
+
+    def transitions(self, window: range) -> list[datetime]:
+        """Naive wall-clock transition times (in ``offset_from``) for *window*."""
+        out = [self.dtstart, *self.rdates]
+        if self.rrule and self.rrule.get("FREQ", "").upper() == "YEARLY":
+            for year in sorted(self.years(window)):
+                out.extend(m for m in self._yearly(year) if m != self.dtstart)
+        return out
+
+
+class _VTimezone(tzinfo):
+    """A ``tzinfo`` built from an invite's VTIMEZONE (STANDARD / DAYLIGHT)."""
+
+    def __init__(
+        self, tzid: str, observances: list[_Observance], location: str | None
+    ) -> None:
+        self.tzid = tzid
+        self.observances = observances
+        self.location = location
+        self._offsets = sorted(
+            {o.offset_from for o in observances} | {o.offset_to for o in observances}
+        )
+
+    def _active_offset_utc(self, instant: datetime) -> timedelta:
+        """UTC offset in force at the naive-UTC *instant*."""
+        window = range(instant.year - 1, instant.year + 2)
+        best: tuple[datetime, timedelta] | None = None
+        for obs in self.observances:
+            for wall in obs.transitions(window):
+                moment = wall - obs.offset_from
+                if moment <= instant and (best is None or moment > best[0]):
+                    best = (moment, obs.offset_to)
+        if best is not None:
+            return best[1]
+        earliest = min(self.observances, key=lambda o: o.dtstart)
+        return earliest.offset_from
+
+    def utcoffset(self, dt: datetime | None) -> timedelta | None:
+        if dt is None:
+            return None
+        wall = dt.replace(tzinfo=None)
+        valid = [o for o in self._offsets if self._active_offset_utc(wall - o) == o]
+        if valid:
+            return min(valid) if dt.fold else max(valid)
+        # Wall time skipped by a spring-forward gap: use the offset before it.
+        return min(self._offsets)
+
+    def dst(self, dt: datetime | None) -> timedelta | None:
+        return None
+
+    def tzname(self, dt: datetime | None) -> str | None:
+        return self.tzid
+
+    def fromutc(self, dt: datetime) -> datetime:
+        naive = dt.replace(tzinfo=None)
+        return (naive + self._active_offset_utc(naive)).replace(tzinfo=self)
+
+
+def _parse_vtimezones(unfolded: str) -> dict[str, _VTimezone]:
+    """Read every VTIMEZONE of an ICS into ``{TZID: _VTimezone}``."""
+    zones: dict[str, _VTimezone] = {}
+    tzid = ""
+    location: str | None = None
+    observances: list[_Observance] = []
+    in_zone = False
+    current: dict[str, Any] | None = None
+    for line in unfolded.split("\n"):
+        stripped = line.strip("\r")
+        upper = stripped.upper()
+        if upper == "BEGIN:VTIMEZONE":
+            in_zone, tzid, location, observances, current = True, "", None, [], None
+            continue
+        if not in_zone:
+            continue
+        if upper == "END:VTIMEZONE":
+            if tzid and observances:
+                zones[tzid] = _VTimezone(tzid, observances, location)
+            in_zone = False
+            continue
+        if upper in ("BEGIN:STANDARD", "BEGIN:DAYLIGHT"):
+            current = {"rdates": []}
+            continue
+        if upper in ("END:STANDARD", "END:DAYLIGHT"):
+            if current:
+                dtstart = current.get("dtstart")
+                off_from = current.get("from")
+                off_to = current.get("to")
+                if dtstart is not None and off_from is not None and off_to is not None:
+                    observances.append(
+                        _Observance(
+                            off_from, off_to, dtstart, current.get("rrule"), current["rdates"]
+                        )
+                    )
+            current = None
+            continue
+        match = _ICS_PROP_RE.match(stripped)
+        if not match:
+            continue
+        name = match.group(1).upper()
+        value = match.group(3).strip()
+        if current is None:
+            if name == "TZID":
+                tzid = value.strip('"')
+            elif name == "X-LIC-LOCATION":
+                location = value
+            continue
+        if name == "DTSTART":
+            current["dtstart"] = _parse_naive_ics_datetime(value)
+        elif name == "TZOFFSETFROM":
+            current["from"] = _parse_utc_offset(value)
+        elif name == "TZOFFSETTO":
+            current["to"] = _parse_utc_offset(value)
+        elif name == "RRULE":
+            rule: dict[str, str] = {}
+            for piece in value.split(";"):
+                if "=" in piece:
+                    key, _, val = piece.partition("=")
+                    rule[key.strip().upper()] = val.strip()
+            current["rrule"] = rule
+        elif name == "RDATE":
+            for item in value.split(","):
+                moment = _parse_naive_ics_datetime(item)
+                if moment is not None:
+                    current["rdates"].append(moment)
+    return zones
+
+
+def _lookup_vtimezone(
+    tzid: str, vtimezones: dict[str, _VTimezone] | None
+) -> _VTimezone | None:
+    if not vtimezones:
+        return None
+    if tzid in vtimezones:
+        return vtimezones[tzid]
+    wanted = tzid.strip().strip('"').lower()
+    for key, zone in vtimezones.items():
+        if key.lower() == wanted:
+            return zone
+    return None
+
+
+def _resolve_tzinfo(
+    tzid: str, vtimezones: dict[str, _VTimezone] | None = None
+) -> tzinfo | None:
+    """Zone for *tzid*: IANA / Windows name, else the invite's own VTIMEZONE."""
+    zone = _zoneinfo_for_tzid(tzid)
+    if zone is not None:
+        return zone
+    vtz = _lookup_vtimezone(tzid, vtimezones)
+    if vtz is None:
+        return None
+    if vtz.location:
+        zone = _zoneinfo_for_tzid(vtz.location)
+        if zone is not None:
+            return zone
+    return vtz
+
+
+def _unresolved_tzid(
+    value: str, params: str, vtimezones: dict[str, _VTimezone] | None
+) -> str | None:
+    """The TZID of a local date-time whose zone cannot be determined, else None."""
+    raw = value.strip()
+    if "T" not in raw or raw.endswith("Z"):
+        return None
+    tzid = _extract_tzid(params)
+    if tzid and _resolve_tzinfo(tzid, vtimezones) is None:
+        return tzid
+    return None
 
 
 def _viewer_tzinfo() -> tzinfo:
@@ -274,7 +729,17 @@ def _format_local_clock(dt: datetime) -> str:
     return f"{date_part} {dt.strftime('%H:%M')}"
 
 
-def _parse_ics_datetime(value: str, params: str) -> datetime | date | None:
+def _parse_ics_datetime(
+    value: str,
+    params: str,
+    vtimezones: dict[str, _VTimezone] | None = None,
+) -> datetime | date | None:
+    """Parse a DTSTART / DTEND value.
+
+    Zoned values become aware UTC datetimes. A local time whose TZID cannot be
+    resolved (not IANA, not a known Windows name, no usable VTIMEZONE) stays
+    naive; callers flag it with ``_unresolved_tzid``.
+    """
     raw = value.strip()
     if not raw:
         return None
@@ -285,11 +750,11 @@ def _parse_ics_datetime(value: str, params: str) -> datetime | date | None:
         if "T" in raw:
             dt = datetime.strptime(raw, "%Y%m%dT%H%M%S")
             if tzid:
-                zone = _zoneinfo_for_tzid(tzid)
+                zone = _resolve_tzinfo(tzid, vtimezones)
                 if zone is not None:
                     # DST-aware: wall time in named zone → absolute UTC.
                     return dt.replace(tzinfo=zone).astimezone(timezone.utc)
-                # Unknown TZID: keep naive floating (do not invent UTC).
+                # Unresolved TZID: stays naive and is flagged by the caller.
                 return dt.replace(tzinfo=None)
             return dt
         return datetime.strptime(raw, "%Y%m%d").date()
@@ -375,13 +840,23 @@ def parse_ics_invite(ics_text: str) -> dict[str, Any] | None:
     start = None
     end = None
     event_tzid: str | None = None
+    unresolved_tzid: str | None = None
+    vtimezones = _parse_vtimezones(unfolded)
     if "DTSTART" in props:
-        start = _parse_ics_datetime(props["DTSTART"][1], props["DTSTART"][0])
+        start = _parse_ics_datetime(props["DTSTART"][1], props["DTSTART"][0], vtimezones)
         raw_tzid = _extract_tzid(props["DTSTART"][0])
-        if raw_tzid and _zoneinfo_for_tzid(raw_tzid) is not None:
-            event_tzid = _normalize_tzid(raw_tzid)
+        if raw_tzid:
+            zone = _zoneinfo_for_tzid(raw_tzid)
+            if zone is not None:
+                event_tzid = zone.key
+        unresolved_tzid = _unresolved_tzid(
+            props["DTSTART"][1], props["DTSTART"][0], vtimezones
+        )
     if "DTEND" in props:
-        end = _parse_ics_datetime(props["DTEND"][1], props["DTEND"][0])
+        end = _parse_ics_datetime(props["DTEND"][1], props["DTEND"][0], vtimezones)
+        unresolved_tzid = unresolved_tzid or _unresolved_tzid(
+            props["DTEND"][1], props["DTEND"][0], vtimezones
+        )
     elif "DURATION" in props and isinstance(start, datetime):
         duration = _parse_duration(props["DURATION"][1])
         if duration is not None:
@@ -439,6 +914,9 @@ def parse_ics_invite(ics_text: str) -> dict[str, Any] | None:
         "end": end_iso,
         "all_day": all_day,
         "tzid": event_tzid,
+        # TZID that could not be resolved: start / end are then naive and are
+        # shown as local time with a note (never silently trusted).
+        "tzid_unresolved": unresolved_tzid,
         "location": location or None,
         "organizer": organizer or None,
         "description": description or None,
@@ -937,7 +1415,8 @@ def format_invite_when(invite: dict[str, Any]) -> str | None:
 
     Converts aware timestamps to the viewer’s local zone (DST-aware). Naive
     times are treated as already local. Appends a zone label such as
-    ``CEST (Europe/Zurich)``. Same-day ranges render as
+    ``CEST (Europe/Zurich)``. A TZID that cannot be resolved adds a note that
+    the time is shown as local time. Same-day ranges render as
     ``YYYY-MM-DD HH:MM – HH:MM …``. All-day events omit the zone label.
     """
     start = invite.get("start")
@@ -959,10 +1438,14 @@ def format_invite_when(invite: dict[str, Any]) -> str | None:
     start_local = _to_display_local(start_dt)
     zone = _zone_label(start_local)
     start_disp = _format_local_clock(start_local)
+    # The invite named a time zone we could not resolve: the time below is the
+    # sender's wall clock shown as local time, so say so instead of hiding it.
+    unresolved = str(invite.get("tzid_unresolved") or "").strip()
+    note = f" (time zone “{unresolved}” unknown, shown as local time)" if unresolved else ""
 
     end_dt = _parse_iso_datetime_string(str(end)) if end else None
     if end_dt is None:
-        return f"{start_disp} {zone}".rstrip() if zone else start_disp
+        return (f"{start_disp} {zone}".rstrip() if zone else start_disp) + note
 
     end_local = _to_display_local(end_dt)
     end_disp = _format_local_clock(end_local)
@@ -972,7 +1455,7 @@ def format_invite_when(invite: dict[str, Any]) -> str | None:
         when = f"{start_date} {start_time} – {end_time}"
     else:
         when = f"{start_disp} – {end_disp}"
-    return f"{when} {zone}".rstrip() if zone else when
+    return (f"{when} {zone}".rstrip() if zone else when) + note
 
 
 def format_invite_copy_text(invite: dict[str, Any]) -> str:

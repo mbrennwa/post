@@ -1357,5 +1357,237 @@ class WritableCalendarFilterTests(unittest.TestCase):
         )
 
 
+def _tz_ics(
+    dtstart_line: str,
+    dtend_line: str | None = None,
+    vtimezone: str = "",
+) -> str:
+    lines = ["BEGIN:VCALENDAR", "METHOD:REQUEST"]
+    if vtimezone:
+        lines.append(vtimezone.strip("\n"))
+    lines += ["BEGIN:VEVENT", "SUMMARY:Zone test", dtstart_line]
+    if dtend_line:
+        lines.append(dtend_line)
+    lines += ["END:VEVENT", "END:VCALENDAR", ""]
+    return "\n".join(lines)
+
+
+# A made-up zone name with Central-European rules: only its VTIMEZONE says what
+# it means (Outlook uses "Customized Time Zone" like this).
+_CUSTOM_VTIMEZONE = """BEGIN:VTIMEZONE
+TZID:Acme Headquarters Time
+BEGIN:STANDARD
+DTSTART:16010101T030000
+TZOFFSETFROM:+0200
+TZOFFSETTO:+0100
+RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=10
+END:STANDARD
+BEGIN:DAYLIGHT
+DTSTART:16010101T020000
+TZOFFSETFROM:+0100
+TZOFFSETTO:+0200
+RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=3
+END:DAYLIGHT
+END:VTIMEZONE
+"""
+
+
+def _start_utc(tzid: str, local: str) -> str | None:
+    invite = parse_ics_invite(_tz_ics(f"DTSTART;TZID={tzid}:{local}"))
+    assert invite is not None
+    return invite["start"]
+
+
+class WindowsTimeZoneTests(unittest.TestCase):
+    def test_windows_names_map_to_utc(self) -> None:
+        cases = [
+            ("W. Europe Standard Time", "20260730T100000", "2026-07-30T08:00:00+00:00"),
+            ("W. Europe Standard Time", "20260115T100000", "2026-01-15T09:00:00+00:00"),
+            ("Central Europe Standard Time", "20260730T100000", "2026-07-30T08:00:00+00:00"),
+            ("Romance Standard Time", "20260115T100000", "2026-01-15T09:00:00+00:00"),
+            ("GMT Standard Time", "20260730T100000", "2026-07-30T09:00:00+00:00"),
+            ("GMT Standard Time", "20260115T100000", "2026-01-15T10:00:00+00:00"),
+            ("Eastern Standard Time", "20260730T100000", "2026-07-30T14:00:00+00:00"),
+            ("Eastern Standard Time", "20260115T100000", "2026-01-15T15:00:00+00:00"),
+            ("Pacific Standard Time", "20260730T100000", "2026-07-30T17:00:00+00:00"),
+            ("India Standard Time", "20260730T100000", "2026-07-30T04:30:00+00:00"),
+            ("Nepal Standard Time", "20260730T100000", "2026-07-30T04:15:00+00:00"),
+            ("Newfoundland Standard Time", "20260115T100000", "2026-01-15T13:30:00+00:00"),
+            ("Tokyo Standard Time", "20260730T100000", "2026-07-30T01:00:00+00:00"),
+            # Southern hemisphere: DST in January, not in July.
+            ("AUS Eastern Standard Time", "20260115T100000", "2026-01-14T23:00:00+00:00"),
+            ("AUS Eastern Standard Time", "20260730T100000", "2026-07-30T00:00:00+00:00"),
+            ("Arabian Standard Time", "20260730T100000", "2026-07-30T06:00:00+00:00"),
+            ("Singapore Standard Time", "20260730T100000", "2026-07-30T02:00:00+00:00"),
+            ("Korea Standard Time", "20260730T100000", "2026-07-30T01:00:00+00:00"),
+        ]
+        for tzid, local, expected in cases:
+            with self.subTest(tzid=tzid, local=local):
+                self.assertEqual(_start_utc(tzid, local), expected)
+
+    def test_windows_name_is_case_insensitive_and_sets_iana_tzid(self) -> None:
+        invite = parse_ics_invite(
+            _tz_ics("DTSTART;TZID=w. europe standard time:20260730T100000")
+        )
+        assert invite is not None
+        self.assertEqual(invite["start"], "2026-07-30T08:00:00+00:00")
+        self.assertEqual(invite["tzid"], "Europe/Berlin")
+        self.assertIsNone(invite["tzid_unresolved"])
+
+    def test_every_windows_name_maps_to_a_known_zone(self) -> None:
+        from post.mail.calendar_invite import _WINDOWS_TZID_ALIASES
+
+        self.assertGreaterEqual(len(_WINDOWS_TZID_ALIASES), 100)
+        for name in _WINDOWS_TZID_ALIASES:
+            with self.subTest(name=name):
+                invite = parse_ics_invite(
+                    _tz_ics(f"DTSTART;TZID={name}:20260730T100000")
+                )
+                assert invite is not None
+                self.assertIsNone(invite["tzid_unresolved"])
+                self.assertTrue(invite["start"].endswith("+00:00"))
+
+    def test_iana_tzid_wins_over_windows_table(self) -> None:
+        self.assertEqual(
+            _start_utc("America/New_York", "20260730T100000"),
+            "2026-07-30T14:00:00+00:00",
+        )
+
+    def test_mozilla_prefixed_iana_tzid(self) -> None:
+        self.assertEqual(
+            _start_utc("/mozilla.org/20050126_1/Europe/Berlin", "20260730T100000"),
+            "2026-07-30T08:00:00+00:00",
+        )
+
+    def test_dst_boundaries_spring_and_autumn(self) -> None:
+        tz = "W. Europe Standard Time"
+        # Spring forward 2026-03-29 02:00 CET -> 03:00 CEST.
+        self.assertEqual(_start_utc(tz, "20260329T015959"), "2026-03-29T00:59:59+00:00")
+        self.assertEqual(_start_utc(tz, "20260329T030000"), "2026-03-29T01:00:00+00:00")
+        # Fall back 2026-10-25 03:00 CEST -> 02:00 CET.
+        self.assertEqual(_start_utc(tz, "20261025T015959"), "2026-10-24T23:59:59+00:00")
+        self.assertEqual(_start_utc(tz, "20261025T030000"), "2026-10-25T02:00:00+00:00")
+
+    def test_quoted_tzid_containing_colon_still_parses_start(self) -> None:
+        ics = _tz_ics(
+            'DTSTART;TZID="(UTC+01:00) Amsterdam, Berlin":20260730T100000',
+            'DTEND;TZID="(UTC+01:00) Amsterdam, Berlin":20260730T110000',
+        )
+        invite = parse_ics_invite(ics)
+        assert invite is not None
+        # Start parses (it used to be dropped); the zone is unknown, not local.
+        self.assertEqual(invite["start"], "2026-07-30T10:00:00")
+        self.assertEqual(invite["end"], "2026-07-30T11:00:00")
+        self.assertEqual(invite["tzid_unresolved"], "(UTC+01:00) Amsterdam, Berlin")
+
+    def test_quoted_tzid_with_colon_can_resolve_via_vtimezone(self) -> None:
+        vtz = _CUSTOM_VTIMEZONE.replace(
+            "Acme Headquarters Time", '"Acme: HQ Time"'
+        )
+        ics = _tz_ics('DTSTART;TZID="Acme: HQ Time":20260730T100000', vtimezone=vtz)
+        invite = parse_ics_invite(ics)
+        assert invite is not None
+        self.assertEqual(invite["start"], "2026-07-30T08:00:00+00:00")
+        self.assertIsNone(invite["tzid_unresolved"])
+
+    def test_unknown_tzid_uses_the_invite_vtimezone(self) -> None:
+        tz = "Acme Headquarters Time"
+        for local, expected in [
+            ("20260730T100000", "2026-07-30T08:00:00+00:00"),
+            ("20260115T100000", "2026-01-15T09:00:00+00:00"),
+            ("20260329T015959", "2026-03-29T00:59:59+00:00"),
+            ("20260329T030000", "2026-03-29T01:00:00+00:00"),
+            ("20261025T015959", "2026-10-24T23:59:59+00:00"),
+            ("20261025T030000", "2026-10-25T02:00:00+00:00"),
+        ]:
+            with self.subTest(local=local):
+                invite = parse_ics_invite(
+                    _tz_ics(f"DTSTART;TZID={tz}:{local}", vtimezone=_CUSTOM_VTIMEZONE)
+                )
+                assert invite is not None
+                self.assertEqual(invite["start"], expected)
+                self.assertIsNone(invite["tzid_unresolved"])
+
+    def test_vtimezone_with_fixed_offset_only(self) -> None:
+        vtz = """BEGIN:VTIMEZONE
+TZID:Fixed Plus Three Thirty
+BEGIN:STANDARD
+DTSTART:16010101T000000
+TZOFFSETFROM:+0330
+TZOFFSETTO:+0330
+END:STANDARD
+END:VTIMEZONE
+"""
+        invite = parse_ics_invite(
+            _tz_ics("DTSTART;TZID=Fixed Plus Three Thirty:20260730T100000", vtimezone=vtz)
+        )
+        assert invite is not None
+        self.assertEqual(invite["start"], "2026-07-30T06:30:00+00:00")
+
+    def test_vtimezone_x_lic_location_gives_iana_zone(self) -> None:
+        vtz = """BEGIN:VTIMEZONE
+TZID:Some Custom Name
+X-LIC-LOCATION:America/Chicago
+BEGIN:STANDARD
+DTSTART:19701101T020000
+TZOFFSETFROM:-0500
+TZOFFSETTO:-0600
+END:STANDARD
+END:VTIMEZONE
+"""
+        invite = parse_ics_invite(
+            _tz_ics("DTSTART;TZID=Some Custom Name:20260730T100000", vtimezone=vtz)
+        )
+        assert invite is not None
+        # Real Chicago rules (CDT in July), not the one-off offset in the stub.
+        self.assertEqual(invite["start"], "2026-07-30T15:00:00+00:00")
+
+    def test_unknown_tzid_without_vtimezone_is_flagged_not_silent(self) -> None:
+        invite = parse_ics_invite(
+            _tz_ics(
+                "DTSTART;TZID=Nowhere Standard Time:20260730T100000",
+                "DTEND;TZID=Nowhere Standard Time:20260730T110000",
+            )
+        )
+        assert invite is not None
+        self.assertEqual(invite["tzid_unresolved"], "Nowhere Standard Time")
+        self.assertEqual(invite["start"], "2026-07-30T10:00:00")
+        with fixed_timezone("Europe/Zurich"):
+            text = format_invite_when(invite)
+        self.assertIn("Nowhere Standard Time", text or "")
+        self.assertIn("unknown", text or "")
+        self.assertTrue((text or "").startswith("2026-07-30 10:00 – 11:00"))
+
+    def test_resolved_zone_has_no_unknown_zone_note(self) -> None:
+        invite = parse_ics_invite(
+            _tz_ics("DTSTART;TZID=W. Europe Standard Time:20260730T100000")
+        )
+        assert invite is not None
+        with fixed_timezone("Europe/Zurich"):
+            text = format_invite_when(invite)
+        self.assertEqual(text, "2026-07-30 10:00 CEST (Europe/Zurich)")
+
+    def test_no_tzid_keeps_floating_behaviour(self) -> None:
+        invite = parse_ics_invite(_tz_ics("DTSTART:20260730T100000"))
+        assert invite is not None
+        self.assertEqual(invite["start"], "2026-07-30T10:00:00")
+        self.assertIsNone(invite["tzid_unresolved"])
+        with fixed_timezone("Europe/Zurich"):
+            text = format_invite_when(invite)
+        self.assertNotIn("unknown", text or "")
+
+    def test_windows_zone_event_is_written_as_utc(self) -> None:
+        invite = parse_ics_invite(
+            _tz_ics(
+                "DTSTART;TZID=Eastern Standard Time:20260730T100000",
+                "DTEND;TZID=Eastern Standard Time:20260730T110000",
+            )
+        )
+        assert invite is not None
+        ics = build_vevent_ics(invite)
+        self.assertEqual(_ics_prop(ics, "DTSTART"), "20260730T140000Z")
+        self.assertEqual(_ics_prop(ics, "DTEND"), "20260730T150000Z")
+
+
 if __name__ == "__main__":
     unittest.main()
