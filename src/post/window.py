@@ -4304,7 +4304,10 @@ class MainWindow(Adw.ApplicationWindow):
             self._restore_messages_after_search()
             return
 
-        self._preserve_pre_search_snapshot()
+        # While a search is active the list holds its results, not the folder:
+        # snapshotting then would make Escape restore the old hits (#609).
+        if self._search_query is None:
+            self._preserve_pre_search_snapshot()
         self._search_query = query
         self._update_search_scope_ui()
         if self._is_multi_folder_scope():
@@ -7121,6 +7124,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         if error is not None:
             self._message_sync_in_progress = False
+            self._release_offline_sync_for_folder_work(load_id)
             self._maybe_run_pending_sync_folder_refresh()
             if account := self._current_account:
                 if self._is_viewing_folder(account.uid, folder_name):
@@ -7163,6 +7167,9 @@ class MainWindow(Adw.ApplicationWindow):
         self._message_total = total
         self._message_list_source = "server"
         self._message_sync_in_progress = False
+        # The refresh is over, but the generation bump below would orphan the
+        # offline-download hold taken for ``load_id`` (#609).
+        self._release_offline_sync_for_folder_work(load_id)
         self._messages_load_generation += 1
         apply_load_id = self._messages_load_generation
         self._set_status(f"Refreshing {folder_name} From Server…")
@@ -8303,20 +8310,36 @@ class MainWindow(Adw.ApplicationWindow):
             self._undo_toast.dismiss()
             self._undo_toast = None
 
+    # Never mutated in place: always reassigned (also the default for windows
+    # built without __init__ in tests).
+    _pending_move_undos: list[dict] = []
+
+    @property
+    def _pending_move_undo(self) -> dict | None:
+        """First pending undo; a move from several folders has one per folder (#609)."""
+        undos = self._pending_move_undos
+        return undos[0] if undos else None
+
+    @_pending_move_undo.setter
+    def _pending_move_undo(self, undo: dict | None) -> None:
+        self._pending_move_undos = [undo] if undo is not None else []
+
     def _clear_move_undo(self) -> None:
-        self._pending_move_undo = None
+        self._pending_move_undos = []
         self._undo_move_action.set_enabled(False)
         self._dismiss_undo_toast_only()
 
     def _trigger_move_undo(self) -> bool:
-        undo = self._pending_move_undo
-        if undo is None:
+        undos = list(self._pending_move_undos)
+        if not undos:
             return False
         # Keep token for awaiting-flush upgrade; drop toast/action until done.
         self._dismiss_undo_toast_only()
         self._undo_move_action.set_enabled(False)
-        self._pending_move_undo = None
-        self._undo_message_move(undo)
+        self._pending_move_undos = []
+        # One reverse per folder group, so none of them is lost (#609).
+        for undo in undos:
+            self._undo_message_move(undo)
         return True
 
     def _arm_move_undo(
@@ -8330,13 +8353,15 @@ class MainWindow(Adw.ApplicationWindow):
         op_type: str = "move_to_folder",
         awaiting_flush: bool = False,
         moved_messages: list[dict] | None = None,
+        add_to_pending: bool = False,
     ) -> bool:
+        """Arm Undo; *add_to_pending* keeps the other folder groups' undos (#609)."""
         source = [str(uid) for uid in (source_uids or []) if uid]
         dest = [str(uid) for uid in (dest_uids or []) if uid]
         if not source and not dest:
             log.warning("Move succeeded but UIDs are unknown; undo disabled")
             return False
-        self._pending_move_undo = {
+        undo = {
             "account_uid": account_uid,
             "source_folder": source_folder,
             "source_uids": source,
@@ -8350,7 +8375,12 @@ class MainWindow(Adw.ApplicationWindow):
                 message for message in (moved_messages or []) if isinstance(message, dict)
             ],
         }
-        self._undo_move_action.set_enabled(not awaiting_flush)
+        self._pending_move_undos = (
+            [*self._pending_move_undos, undo] if add_to_pending else [undo]
+        )
+        self._undo_move_action.set_enabled(
+            any(not item.get("awaiting_flush") for item in self._pending_move_undos)
+        )
         return True
 
     def _show_move_undo_toast(self, label: str) -> bool:
@@ -8386,6 +8416,7 @@ class MainWindow(Adw.ApplicationWindow):
         source_uids: list[str] | None = None,
         op_type: str = "move_to_folder",
         moved_messages: list[dict] | None = None,
+        add_to_pending: bool = False,
     ) -> None:
         if not self._arm_move_undo(
             account_uid=account_uid,
@@ -8395,6 +8426,7 @@ class MainWindow(Adw.ApplicationWindow):
             source_uids=source_uids,
             op_type=op_type,
             moved_messages=moved_messages,
+            add_to_pending=add_to_pending,
         ):
             return
         self._show_move_undo_toast(label)
@@ -8404,9 +8436,13 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _apply_flush_undo_events(self, events: list[dict]) -> None:
         """Upgrade pending cancel-undo with dest UIDs after flush (#499)."""
-        undo = self._pending_move_undo
-        if undo is None or not events:
+        if not events:
             return
+        # One pending undo per folder group of a move (#609).
+        for undo in list(self._pending_move_undos):
+            self._apply_flush_undo_events_to(undo, events)
+
+    def _apply_flush_undo_events_to(self, undo: dict, events: list[dict]) -> None:
         matched = False
         for event in events:
             if str(event.get("account_uid") or "") != undo.get("account_uid"):
@@ -8443,17 +8479,19 @@ class MainWindow(Adw.ApplicationWindow):
         if not matched:
             return
 
-        self._pending_move_undo = undo
         if undo.get("awaiting_flush"):
             dest_folder = undo.get("dest_folder") or ""
+            others = [item for item in self._pending_move_undos if item is not undo]
             if dest_folder:
                 # Without destination UIDs the reverse finds the messages
                 # again from the rows captured at move time (#592).
                 undo["awaiting_flush"] = False
-                self._pending_move_undo = None
+                self._pending_move_undos = others
                 self._run_immediate_reverse_undo(dict(undo))
             else:
-                self._clear_move_undo()
+                self._pending_move_undos = others
+                if not others:
+                    self._clear_move_undo()
                 show_error_toast(
                     self,
                     "Could not undo: destination folder unknown",
@@ -8575,6 +8613,7 @@ class MainWindow(Adw.ApplicationWindow):
             op_type=str(undo.get("op_type") or "move_to_folder"),
             awaiting_flush=True,
             moved_messages=list(undo.get("moved_messages") or []),
+            add_to_pending=True,
         )
         self._set_status("Restoring messages…")
         return False
@@ -8823,6 +8862,7 @@ class MainWindow(Adw.ApplicationWindow):
                     source_uids=moved_uids,
                     op_type=op_type,
                     moved_messages=moved_messages,
+                    add_to_pending=True,
                 )
             self._set_status(
                 self._queued_sync_status(
@@ -8846,6 +8886,7 @@ class MainWindow(Adw.ApplicationWindow):
                 source_uids=moved_uids,
                 op_type=op_type,
                 moved_messages=moved_messages,
+                add_to_pending=True,
             )
             self._set_status(f"{status_label}  ·  Ctrl+Z to undo")
         elif moved_uids:
@@ -8860,10 +8901,11 @@ class MainWindow(Adw.ApplicationWindow):
                 source_uids=moved_uids,
                 op_type=op_type,
                 moved_messages=moved_messages,
+                add_to_pending=True,
             )
             self._set_status(f"{status_label}  ·  Ctrl+Z to undo")
         else:
-            self._clear_move_undo()
+            # Keep the undos of the other folder groups of this move (#609).
             self._set_status(status_label)
 
     def _on_messages_moved(

@@ -25,6 +25,10 @@ OperationType = Literal[
 ]
 
 
+# A hard-failed operation is dropped (with a visible reason) on this attempt.
+MAX_OPERATION_ATTEMPTS = 3
+
+
 @dataclass
 class QueuedOperation:
     op_type: OperationType
@@ -35,6 +39,9 @@ class QueuedOperation:
     seen: bool | None = None
     flagged: bool | None = None
     queued_at: float = 0.0
+    # Hard-failed flush attempts so far; the flush drops the operation after
+    # MAX_OPERATION_ATTEMPTS (#605). Missing in files written by older versions.
+    attempts: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -54,6 +61,7 @@ class QueuedOperation:
             seen=data.get("seen") if "seen" in data else None,
             flagged=data.get("flagged") if "flagged" in data else None,
             queued_at=float(data.get("queued_at") or 0.0),
+            attempts=max(0, int(data.get("attempts") or 0)),
         )
 
 
