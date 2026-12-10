@@ -240,6 +240,9 @@ _TEAMS_PROP_KEYS = (
     "X-MICROSOFT-SKYPETEAMSMEETINGURL2",
 )
 
+# Recurrence properties; unlike the other fields these may repeat.
+_RECURRENCE_PROPS = frozenset({"RRULE", "RDATE", "EXDATE"})
+
 # iTIP methods that are not "add this event" (RSVP / cancel / counter-propose).
 _NON_ADDABLE_ICS_METHODS = frozenset({"REPLY", "CANCEL", "COUNTER"})
 
@@ -788,6 +791,75 @@ def _datetime_to_iso(value: Any) -> str | None:
     return str(value)
 
 
+def _normalize_rrule(rule: str, *, all_day: bool, start_tz: tzinfo | None) -> str:
+    """Make ``UNTIL`` match DTSTART's type (RFC 5545 §3.3.10).
+
+    All-day series need a DATE; timed series need UTC (``…Z``). Outlook and
+    others sometimes send a local or date-only UNTIL, which calendars reject.
+    """
+    pieces: list[str] = []
+    for piece in rule.strip().split(";"):
+        key, sep, value = piece.partition("=")
+        if sep and key.strip().upper() == "UNTIL":
+            value = value.strip()
+            if all_day:
+                value = value[:8]
+            elif not value.upper().endswith("Z"):
+                naive = _parse_naive_ics_datetime(value)
+                if naive is None and re.fullmatch(r"\d{8}", value):
+                    naive = datetime.strptime(value, "%Y%m%d").replace(
+                        hour=23, minute=59, second=59
+                    )
+                if naive is not None:
+                    zone = start_tz or _viewer_tzinfo()
+                    value = (
+                        naive.replace(tzinfo=zone)
+                        .astimezone(timezone.utc)
+                        .strftime("%Y%m%dT%H%M%SZ")
+                    )
+            piece = f"UNTIL={value}"
+        pieces.append(piece)
+    return ";".join(pieces)
+
+
+def _parse_recurrence(
+    recurrence: dict[str, list[tuple[str, str]]],
+    vtimezones: dict[str, _VTimezone] | None,
+    *,
+    all_day: bool,
+    start_tz: tzinfo | None,
+) -> tuple[str | None, list[str], list[str]]:
+    """RRULE text and RDATE / EXDATE lists (ISO strings, UTC for zoned times)."""
+    rrule_text: str | None = None
+    for _params, value in recurrence.get("RRULE", []):
+        if value.strip():
+            rrule_text = _normalize_rrule(value, all_day=all_day, start_tz=start_tz)
+            break
+
+    def collect(name: str) -> list[str]:
+        found: list[str] = []
+        for params, value in recurrence.get(name, []):
+            for item in value.split(","):
+                # RDATE;VALUE=PERIOD:start/end-or-duration: keep the start.
+                item = item.split("/", 1)[0].strip()
+                parsed = _parse_ics_datetime(item, params, vtimezones)
+                if parsed is None:
+                    continue
+                if all_day:
+                    iso = (
+                        parsed.date().isoformat()
+                        if isinstance(parsed, datetime)
+                        else parsed.isoformat()
+                    )
+                else:
+                    iso = parsed.isoformat()
+                if iso not in found:
+                    found.append(iso)
+        return found
+
+    return rrule_text, collect("RDATE"), collect("EXDATE")
+
+
 def parse_ics_invite(ics_text: str) -> dict[str, Any] | None:
     """Parse the first VEVENT from ICS text into an invite dict."""
     if not ics_text or "BEGIN:VEVENT" not in ics_text.upper():
@@ -798,16 +870,29 @@ def parse_ics_invite(ics_text: str) -> dict[str, Any] | None:
     unfolded = unfold_ics(ics_text)
     in_event = False
     props: dict[str, tuple[str, str]] = {}
+    recurrence: dict[str, list[tuple[str, str]]] = {}
+    depth = 0
     for line in unfolded.split("\n"):
         stripped = line.strip("\r")
         upper = stripped.upper()
         if upper == "BEGIN:VEVENT":
             in_event = True
             props = {}
+            recurrence = {}
+            depth = 0
             continue
         if upper == "END:VEVENT":
             break
         if not in_event:
+            continue
+        # Skip nested components (VALARM) so their properties are not the event's.
+        if upper.startswith("BEGIN:"):
+            depth += 1
+            continue
+        if upper.startswith("END:"):
+            depth = max(0, depth - 1)
+            continue
+        if depth:
             continue
         match = _ICS_PROP_RE.match(stripped)
         if not match:
@@ -815,6 +900,9 @@ def parse_ics_invite(ics_text: str) -> dict[str, Any] | None:
         name = match.group(1).upper()
         params = match.group(2) or ""
         value = match.group(3)
+        if name in _RECURRENCE_PROPS:
+            recurrence.setdefault(name, []).append((params, value))
+            continue
         # First occurrence wins for standard fields; keep Teams URL props.
         if name not in props or name.startswith("X-MICROSOFT-"):
             props[name] = (params, value)
@@ -846,8 +934,8 @@ def parse_ics_invite(ics_text: str) -> dict[str, Any] | None:
         start = _parse_ics_datetime(props["DTSTART"][1], props["DTSTART"][0], vtimezones)
         raw_tzid = _extract_tzid(props["DTSTART"][0])
         if raw_tzid:
-            zone = _zoneinfo_for_tzid(raw_tzid)
-            if zone is not None:
+            zone = _resolve_tzinfo(raw_tzid, vtimezones)
+            if isinstance(zone, ZoneInfo):
                 event_tzid = zone.key
         unresolved_tzid = _unresolved_tzid(
             props["DTSTART"][1], props["DTSTART"][0], vtimezones
@@ -861,6 +949,16 @@ def parse_ics_invite(ics_text: str) -> dict[str, Any] | None:
         duration = _parse_duration(props["DURATION"][1])
         if duration is not None:
             end = start + duration
+
+    start_tz: tzinfo | None = None
+    if "DTSTART" in props:
+        tzid_text = _extract_tzid(props["DTSTART"][0])
+        if tzid_text:
+            start_tz = _resolve_tzinfo(tzid_text, vtimezones)
+    start_is_date = isinstance(start, date) and not isinstance(start, datetime)
+    rrule_text, rdate_list, exdate_list = _parse_recurrence(
+        recurrence, vtimezones, all_day=start_is_date, start_tz=start_tz
+    )
 
     meeting_url = ""
     if "URL" in props:
@@ -917,6 +1015,11 @@ def parse_ics_invite(ics_text: str) -> dict[str, Any] | None:
         # TZID that could not be resolved: start / end are then naive and are
         # shown as local time with a note (never silently trusted).
         "tzid_unresolved": unresolved_tzid,
+        # Recurrence, kept so Add to Calendar creates the whole series (#600).
+        # rrule: RRULE value (UNTIL normalised); rdate / exdate: ISO strings.
+        "rrule": rrule_text,
+        "rdate": rdate_list,
+        "exdate": exdate_list,
         "location": location or None,
         "organizer": organizer or None,
         "description": description or None,
@@ -1503,7 +1606,8 @@ def build_vevent_ics(invite: dict[str, Any]) -> str:
 
     Includes UID and DTSTAMP. Returns a single VEVENT component (not a
     surrounding VCALENDAR), which is what EDS expects. Timed events are
-    always written as UTC (``…Z``).
+    written as UTC (``…Z``); a recurring timed event with an IANA zone keeps
+    that ``TZID`` instead, together with its RRULE / RDATE / EXDATE (#600).
     """
     import uuid
 
@@ -1540,14 +1644,54 @@ def build_vevent_ics(invite: dict[str, Any]) -> str:
         f"DTSTAMP:{dtstamp}",
         f"SUMMARY:{esc(str(title))}",
     ]
+    rrule = str(invite.get("rrule") or "").strip()
+    rdates = [str(v) for v in invite.get("rdate") or [] if v]
+    exdates = [str(v) for v in invite.get("exdate") or [] if v]
+    recurring = bool(rrule or rdates)
+    # A recurring timed event keeps its own zone (IANA name), so the series
+    # follows that zone's daylight saving instead of shifting by an hour. The
+    # TZID is written without a VTIMEZONE (EDS resolves IANA names itself); an
+    # event without an IANA zone is written in UTC, which cannot follow DST.
+    series_zone: ZoneInfo | None = None
+    if recurring and not all_day:
+        series_zone = _iana_zone(str(invite.get("tzid") or ""))
+
+    def local_stamp(iso_value: str) -> str:
+        dt = _parse_iso_datetime_string(iso_value.strip())
+        if dt is None:
+            raise ValueError(f"Invalid invite datetime: {iso_value!r}")
+        assert series_zone is not None
+        return _as_utc(dt).astimezone(series_zone).strftime("%Y%m%dT%H%M%S")
+
     if all_day:
         lines.append(f"DTSTART;VALUE=DATE:{dtstart}")
         if end:
             lines.append(f"DTEND;VALUE=DATE:{to_ics_stamp(str(end), True)}")
+    elif series_zone is not None:
+        tz_param = f";TZID={series_zone.key}"
+        lines.append(f"DTSTART{tz_param}:{local_stamp(str(start))}")
+        if end:
+            lines.append(f"DTEND{tz_param}:{local_stamp(str(end))}")
     else:
         lines.append(f"DTSTART:{dtstart}")
         if end:
             lines.append(f"DTEND:{to_ics_stamp(str(end), False)}")
+
+    if recurring:
+        if rrule:
+            lines.append(f"RRULE:{rrule}")
+        for name, values in (("RDATE", rdates), ("EXDATE", exdates)):
+            if not values:
+                continue
+            if all_day:
+                stamps = ",".join(to_ics_stamp(v, True) for v in values)
+                lines.append(f"{name};VALUE=DATE:{stamps}")
+            elif series_zone is not None:
+                stamps = ",".join(local_stamp(v) for v in values)
+                lines.append(f"{name};TZID={series_zone.key}:{stamps}")
+            else:
+                stamps = ",".join(to_ics_stamp(v, False) for v in values)
+                lines.append(f"{name}:{stamps}")
 
     location = invite.get("location")
     meeting_url = invite.get("meeting_url")

@@ -1589,5 +1589,204 @@ END:VTIMEZONE
         self.assertEqual(_ics_prop(ics, "DTEND"), "20260730T150000Z")
 
 
+def _vevent_lines(ics: str) -> list[str]:
+    return [line for line in ics.split("\r\n") if line]
+
+
+def _recurring_ics(*extra: str, dtstart: str | None = None, dtend: str | None = None) -> str:
+    lines = [
+        "BEGIN:VCALENDAR",
+        "METHOD:REQUEST",
+        "BEGIN:VEVENT",
+        "SUMMARY:Team weekly",
+        dtstart or "DTSTART;TZID=W. Europe Standard Time:20260105T100000",
+        dtend or "DTEND;TZID=W. Europe Standard Time:20260105T110000",
+        *extra,
+        "END:VEVENT",
+        "END:VCALENDAR",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+class RecurrenceTests(unittest.TestCase):
+    def test_weekly_rrule_with_count_is_kept(self) -> None:
+        invite = parse_ics_invite(_recurring_ics("RRULE:FREQ=WEEKLY;COUNT=10;BYDAY=MO"))
+        assert invite is not None
+        self.assertEqual(invite["rrule"], "FREQ=WEEKLY;COUNT=10;BYDAY=MO")
+        lines = _vevent_lines(build_vevent_ics(invite))
+        self.assertIn("RRULE:FREQ=WEEKLY;COUNT=10;BYDAY=MO", lines)
+
+    def test_non_recurring_invite_output_is_unchanged(self) -> None:
+        invite = parse_ics_invite(_recurring_ics())
+        assert invite is not None
+        self.assertIsNone(invite["rrule"])
+        self.assertEqual(invite["rdate"], [])
+        self.assertEqual(invite["exdate"], [])
+        ics = build_vevent_ics(invite)
+        self.assertEqual(_ics_prop(ics, "DTSTART"), "20260105T090000Z")
+        self.assertEqual(_ics_prop(ics, "DTEND"), "20260105T100000Z")
+        for name in ("RRULE", "RDATE", "EXDATE"):
+            self.assertNotIn(f"\r\n{name}", ics)
+        self.assertNotIn("TZID", ics)
+
+    def test_recurring_timed_event_keeps_its_zone_across_dst(self) -> None:
+        invite = parse_ics_invite(_recurring_ics("RRULE:FREQ=WEEKLY;COUNT=20"))
+        assert invite is not None
+        lines = _vevent_lines(build_vevent_ics(invite))
+        # Wall time stays 10:00 Berlin; UTC would be 09:00 now and 08:00 after
+        # the change to summer time.
+        self.assertIn("DTSTART;TZID=Europe/Berlin:20260105T100000", lines)
+        self.assertIn("DTEND;TZID=Europe/Berlin:20260105T110000", lines)
+        self.assertFalse(any(line.startswith("DTSTART:") for line in lines))
+
+    def test_recurring_event_starting_in_summer_time(self) -> None:
+        invite = parse_ics_invite(
+            _recurring_ics(
+                "RRULE:FREQ=DAILY;COUNT=3",
+                dtstart="DTSTART;TZID=Eastern Standard Time:20260710T150000",
+                dtend="DTEND;TZID=Eastern Standard Time:20260710T160000",
+            )
+        )
+        assert invite is not None
+        lines = _vevent_lines(build_vevent_ics(invite))
+        self.assertIn("DTSTART;TZID=America/New_York:20260710T150000", lines)
+        self.assertIn("DTEND;TZID=America/New_York:20260710T160000", lines)
+
+    def test_exdate_is_kept_in_the_event_zone(self) -> None:
+        invite = parse_ics_invite(
+            _recurring_ics(
+                "RRULE:FREQ=WEEKLY",
+                "EXDATE;TZID=W. Europe Standard Time:20260112T100000,20260413T100000",
+                "EXDATE;TZID=W. Europe Standard Time:20260119T100000",
+            )
+        )
+        assert invite is not None
+        self.assertEqual(len(invite["exdate"]), 3)
+        lines = _vevent_lines(build_vevent_ics(invite))
+        # 2026-04-13 is in summer time: still 10:00 local.
+        self.assertIn(
+            "EXDATE;TZID=Europe/Berlin:20260112T100000,20260413T100000,20260119T100000",
+            lines,
+        )
+
+    def test_rdate_is_kept(self) -> None:
+        invite = parse_ics_invite(
+            _recurring_ics(
+                "RRULE:FREQ=WEEKLY;COUNT=2",
+                "RDATE;TZID=W. Europe Standard Time:20260301T140000",
+            )
+        )
+        assert invite is not None
+        lines = _vevent_lines(build_vevent_ics(invite))
+        self.assertIn("RDATE;TZID=Europe/Berlin:20260301T140000", lines)
+
+    def test_rdate_without_rrule_is_recurring(self) -> None:
+        invite = parse_ics_invite(
+            _recurring_ics("RDATE;TZID=W. Europe Standard Time:20260301T140000")
+        )
+        assert invite is not None
+        ics = build_vevent_ics(invite)
+        self.assertIn("DTSTART;TZID=Europe/Berlin:20260105T100000", ics)
+        self.assertIn("RDATE;TZID=Europe/Berlin:20260301T140000", ics)
+
+    def test_all_day_recurring_event(self) -> None:
+        invite = parse_ics_invite(
+            _recurring_ics(
+                "RRULE:FREQ=YEARLY;UNTIL=20300101T000000Z",
+                "EXDATE;VALUE=DATE:20270101",
+                "RDATE;VALUE=DATE:20260707",
+                dtstart="DTSTART;VALUE=DATE:20260101",
+                dtend="DTEND;VALUE=DATE:20260102",
+            )
+        )
+        assert invite is not None
+        self.assertTrue(invite["all_day"])
+        self.assertEqual(invite["exdate"], ["2027-01-01"])
+        self.assertEqual(invite["rdate"], ["2026-07-07"])
+        lines = _vevent_lines(build_vevent_ics(invite))
+        self.assertIn("DTSTART;VALUE=DATE:20260101", lines)
+        self.assertIn("DTEND;VALUE=DATE:20260102", lines)
+        # All-day series need a DATE UNTIL.
+        self.assertIn("RRULE:FREQ=YEARLY;UNTIL=20300101", lines)
+        self.assertIn("EXDATE;VALUE=DATE:20270101", lines)
+        self.assertIn("RDATE;VALUE=DATE:20260707", lines)
+        self.assertFalse(any("TZID" in line for line in lines))
+
+    def test_local_until_becomes_utc(self) -> None:
+        invite = parse_ics_invite(
+            _recurring_ics("RRULE:FREQ=WEEKLY;UNTIL=20260630T100000")
+        )
+        assert invite is not None
+        # 10:00 CEST = 08:00Z; a timed series needs a UTC UNTIL.
+        self.assertEqual(invite["rrule"], "FREQ=WEEKLY;UNTIL=20260630T080000Z")
+
+    def test_utc_event_stays_utc(self) -> None:
+        invite = parse_ics_invite(
+            _recurring_ics(
+                "RRULE:FREQ=WEEKLY;COUNT=4",
+                "EXDATE:20260112T100000Z",
+                dtstart="DTSTART:20260105T100000Z",
+                dtend="DTEND:20260105T110000Z",
+            )
+        )
+        assert invite is not None
+        lines = _vevent_lines(build_vevent_ics(invite))
+        self.assertIn("DTSTART:20260105T100000Z", lines)
+        self.assertIn("RRULE:FREQ=WEEKLY;COUNT=4", lines)
+        self.assertIn("EXDATE:20260112T100000Z", lines)
+
+    def test_zone_from_vtimezone_without_iana_name_falls_back_to_utc(self) -> None:
+        ics = _tz_ics(
+            "DTSTART;TZID=Acme Headquarters Time:20260105T100000\n"
+            "RRULE:FREQ=WEEKLY;COUNT=3",
+            vtimezone=_CUSTOM_VTIMEZONE,
+        )
+        invite = parse_ics_invite(ics)
+        assert invite is not None
+        self.assertEqual(invite["rrule"], "FREQ=WEEKLY;COUNT=3")
+        lines = _vevent_lines(build_vevent_ics(invite))
+        # Known limitation: no IANA zone to write, so the series is in UTC.
+        self.assertIn("DTSTART:20260105T090000Z", lines)
+        self.assertIn("RRULE:FREQ=WEEKLY;COUNT=3", lines)
+
+    def test_valarm_properties_do_not_leak_into_the_event(self) -> None:
+        invite = parse_ics_invite(
+            _recurring_ics(
+                "RRULE:FREQ=DAILY;COUNT=2",
+                "BEGIN:VALARM",
+                "ACTION:DISPLAY",
+                "DESCRIPTION:Reminder text",
+                "RRULE:FREQ=HOURLY",
+                "END:VALARM",
+            )
+        )
+        assert invite is not None
+        self.assertEqual(invite["rrule"], "FREQ=DAILY;COUNT=2")
+        self.assertIsNone(invite["description"])
+
+    def test_generated_recurring_event_parses_with_libical(self) -> None:
+        try:
+            import gi
+
+            gi.require_version("ICalGLib", "3.0")
+            from gi.repository import ICalGLib
+        except (ImportError, ValueError):
+            self.skipTest("ICalGLib not available")
+        invite = parse_ics_invite(
+            _recurring_ics(
+                "RRULE:FREQ=WEEKLY;COUNT=10",
+                "EXDATE;TZID=W. Europe Standard Time:20260112T100000",
+                "RDATE;TZID=W. Europe Standard Time:20260301T140000",
+            )
+        )
+        assert invite is not None
+        component = ICalGLib.Component.new_from_string(build_vevent_ics(invite))
+        self.assertIsNotNone(component)
+        text = component.as_ical_string()
+        self.assertIn("RRULE:FREQ=WEEKLY;COUNT=10", text)
+        self.assertIn("DTSTART;TZID=Europe/Berlin:20260105T100000", text)
+
+
 if __name__ == "__main__":
     unittest.main()
