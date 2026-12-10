@@ -3137,11 +3137,23 @@ class MainWindow(Adw.ApplicationWindow):
         if notification.uid is None:
             return
 
+        # Rows loaded from the folder are keyed by MessageId, a just-saved one
+        # by bare UID. Look up both forms, or the old row stays next to the
+        # new one (#581).
+        previous_keys = self._draft_row_keys(notification, notification.previous_uid)
+        new_keys = self._draft_row_keys(notification, notification.uid)
         existing: dict | None = None
-        for lookup_uid in (notification.uid, notification.previous_uid):
-            if lookup_uid:
-                existing = self._message_list_view.get_message(lookup_uid)
-                if existing is not None:
+        replace_key: str | None = None
+        for lookup_key in (*new_keys, *previous_keys):
+            existing = self._message_list_view.get_message(lookup_key)
+            if existing is not None:
+                if lookup_key in previous_keys:
+                    replace_key = lookup_key
+                break
+        if replace_key is None:
+            for lookup_key in previous_keys:
+                if self._message_list_view.get_message(lookup_key) is not None:
+                    replace_key = lookup_key
                     break
 
         flags = dict((existing or {}).get("flags") or {})
@@ -3158,15 +3170,29 @@ class MainWindow(Adw.ApplicationWindow):
         self._message_list_view.upsert_message(
             message,
             folder_name=notification.folder_name,
-            replace_uid=notification.previous_uid,
+            replace_uid=replace_key,
         )
         self._upsert_message_in_folder_cache(message, notification.previous_uid)
         if (
-            notification.previous_uid
-            and self._current_message_uid == notification.previous_uid
+            previous_keys
+            and self._current_message_uid in previous_keys
             and notification.uid is not None
         ):
             self._current_message_uid = notification.uid
+
+    @staticmethod
+    def _draft_row_keys(
+        notification: SavedDraftNotification, uid: str | None
+    ) -> tuple[str, ...]:
+        """List keys a saved draft's row may have: MessageId and bare UID (#581)."""
+        if not uid:
+            return ()
+        return (
+            format_message_id(
+                notification.account_uid, notification.folder_name, uid
+            ),
+            uid,
+        )
 
     def _upsert_message_in_folder_cache(
         self,
