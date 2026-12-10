@@ -146,6 +146,7 @@ from .draft_queue import (
     resolve_draft_uid,
 )
 from .operation_queue import (
+    MAX_OPERATION_ATTEMPTS,
     OperationType,
     QueuedOperation,
     acquire_flush_lease,
@@ -363,6 +364,9 @@ _COUNT_POLL_HELPER_WAIT_SECONDS = 3.0
 # takes the lock for its next operation (#549).
 _FLUSH_YIELD_MAX_SECONDS = 30.0
 _FLUSH_YIELD_POLL_SECONDS = 0.1
+# A flush pass stops after this many hard-failed operations: one dead action is
+# skipped (#605), but many failing in a row point at the server, not the queue.
+_FLUSH_MAX_HARD_FAILURES_PER_PASS = 2
 # Helper RPCs that must preempt offline downsync and count as interactive (#482).
 # A local-only folder list waits this long for a busy helper before it is
 # answered from the local copy (#549). Long enough that an idle helper answers
@@ -993,7 +997,7 @@ class _FlushStep:
     """Outcome of flushing one queued operation (#549).
 
     ``attempted_id`` is ``None`` when nothing was left to try. ``stop`` ends the
-    pass (network deferred, hard failure); ``skip_account`` leaves the rest of
+    pass (network deferred); ``skip_account`` leaves the rest of
     that account's queue for later (sign-in needed, cannot contact the server).
     """
 
@@ -4507,8 +4511,12 @@ class MailService:
         to wait for every queued move. One call per operation releases the
         lock in between, and the loop pauses while an interactive call waits.
         A failed call ends this account's pass; operations already flushed count.
+        A hard-failed operation does not end the pass (#605) unless
+        ``_FLUSH_MAX_HARD_FAILURES_PER_PASS`` operations failed (a systemic
+        problem, not one dead action).
         """
         flushed = 0
+        hard_failed_ops = 0
         attempted: list[str] = []
         while True:
             self._yield_to_interactive_helper_work()
@@ -4536,6 +4544,10 @@ class MailService:
             self._last_flush_undo_events.extend(undo_events)
             if step.get("stop") or step.get("skip_account"):
                 break
+            if failures:
+                hard_failed_ops += 1
+                if hard_failed_ops >= _FLUSH_MAX_HARD_FAILURES_PER_PASS:
+                    break
         return flushed
 
     @staticmethod
@@ -5509,6 +5521,7 @@ class MailService:
         undo_events: list[dict[str, Any]] = []
         attempted: set[str] = set()
         skipped_accounts: set[str] = set()
+        hard_failed_ops = 0
         while True:
             step = self._flush_next_operation_unlocked(
                 account_uid,
@@ -5525,6 +5538,10 @@ class MailService:
                 skipped_accounts.add(step.account_uid)
             if step.stop:
                 break
+            if step.hard_failures:
+                hard_failed_ops += 1
+                if hard_failed_ops >= _FLUSH_MAX_HARD_FAILURES_PER_PASS:
+                    break
         return {
             "flushed": flushed,
             "hard_failures": hard_failures,
@@ -5671,8 +5688,11 @@ class MailService:
                 queue_id,
                 operation.op_type,
             )
-            # Hard failure: keep the op, clear pending so the list can
-            # show the rows again, and tell the UI to reload (#503).
+            # Hard failure: clear pending so the list can show the rows
+            # again and tell the UI to reload (#503). Count the attempt and
+            # keep the op for a retry; after MAX_OPERATION_ATTEMPTS drop it
+            # with a visible reason. The pass carries on with the next
+            # operation, so one dead action cannot block the queue (#605).
             if operation.op_type in {
                 "archive",
                 "move_to_trash",
@@ -5683,16 +5703,41 @@ class MailService:
                     operation.folder_name,
                     list(operation.message_uids),
                 )
+            operation.attempts += 1
+            dropped = operation.attempts >= MAX_OPERATION_ATTEMPTS
+            error_text = str(exc)
+            if dropped:
+                log.warning(
+                    "Queued operation %s (%s) dropped after %d failed attempts",
+                    queue_id,
+                    operation.op_type,
+                    operation.attempts,
+                )
+                remove_queued_operation(queue_id)
+                error_text = (
+                    f"{operation.op_type} in {operation.folder_name} gave up "
+                    f"after {operation.attempts} attempts: {error_text}"
+                )
+            else:
+                try:
+                    enqueue_operation(operation, queue_id=queue_id)
+                except OSError:
+                    log.warning(
+                        "Could not record failed attempt for %s",
+                        queue_id,
+                        exc_info=True,
+                    )
             step.hard_failures.append(
                 {
                     "account_uid": operation.account_uid,
                     "folder_name": operation.folder_name,
                     "message_uids": list(operation.message_uids),
                     "op_type": operation.op_type,
-                    "error": str(exc),
+                    "error": error_text,
+                    "attempts": operation.attempts,
+                    "dropped": dropped,
                 }
             )
-            step.stop = True
             return
         else:
             if operation.op_type in {
