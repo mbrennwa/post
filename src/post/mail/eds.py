@@ -14665,10 +14665,12 @@ class MailService:
     def _spool_trash_messages_unlocked(
         self, account_uid: str, folder_name: str, message_uids: list[str]
     ) -> dict[str, Any]:
-        """Delete messages from an mbox spool inbox.
+        """Permanently delete messages from an mbox spool inbox.
 
         Camel crashes when moving from CamelSpoolStore to VTrashFolder, so spool
-        accounts remove messages via DELETED + expunge instead.
+        accounts remove messages via DELETED + expunge instead. The spool is a
+        single mbox with no Trash folder: nothing is kept, so the result does
+        not name a destination and the window asks before deleting (#610).
         """
         if not message_uids:
             return {"moved_uids": []}
@@ -14695,10 +14697,16 @@ class MailService:
             "source_folder": folder_name,
             "source_folder_unread": source_unread,
             "source_folder_total": source_total,
-            "destination_folder": ".#evolution/Trash",
-            "destination_folder_unread": -1,
-            "destination_folder_total": -1,
+            "destination_folder": None,
+            "permanently_deleted": True,
         }
+
+    def trash_is_permanent(self, account_uid: str) -> bool:
+        """True when "move to Trash" deletes for good (System Mail spool, #610)."""
+        try:
+            return self.get_account(account_uid).backend == "spool"
+        except ValueError:
+            return False
 
     def _archive_messages_unlocked(
         self, account_uid: str, folder_name: str, message_uids: list[str]
