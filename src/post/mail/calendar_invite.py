@@ -496,6 +496,47 @@ def is_teams_meet_join(url: str) -> bool:
     return _url_path(url).startswith("/meet/")
 
 
+# First path segments on conferencing hosts that are help, marketing or account
+# pages, not a way to join a meeting (#585).
+_NON_JOIN_PATH_PREFIXES = (
+    "/support",
+    "/help",
+    "/download",
+    "/pricing",
+    "/signup",
+    "/signin",
+    "/products",
+    "/solutions",
+    "/resources",
+    "/blog",
+    "/contact",
+    "/webinar",
+    "/landing",
+    "/new",
+)
+_NON_JOIN_HOST_PREFIXES = ("support.", "help.", "blog.", "explore.")
+
+
+def _is_non_join_page(url: str) -> bool:
+    """True for a root, help, marketing or account page on a conferencing host."""
+    host = _url_host(url)
+    if host.startswith(_NON_JOIN_HOST_PREFIXES):
+        return True
+    path = _url_path(url)
+    if path in ("", "/"):
+        # A bare host is never a meeting. Rewritten links keep the target in
+        # the query string, so only judge URLs whose host is a marker host.
+        return any(
+            host == marker or host.endswith("." + marker)
+            for marker in _MEETING_HOST_MARKERS
+        )
+    # "/download", "/download/x", "/downloads.html"; not "/newsroom".
+    return any(
+        re.match(re.escape(prefix) + r"s?(?:[/.?#]|$)", path)
+        for prefix in _NON_JOIN_PATH_PREFIXES
+    )
+
+
 def is_join_url(url: str) -> bool:
     """True for a conferencing join URL (not help / dial-in / meeting options)."""
     if not _is_meeting_url(url):
@@ -503,24 +544,28 @@ def is_join_url(url: str) -> bool:
     if _is_teams_join_host(url):
         path = _url_path(url)
         return path.startswith("/meet/") or "/meetup-join" in path
-    return True
+    return not _is_non_join_page(url)
 
 
-def iter_meeting_urls(text: str | None):
-    """Yield meeting URLs found in *text*."""
+def iter_meeting_urls(text: str | None, *, join_only: bool = False):
+    """Yield meeting URLs found in *text* (only join URLs with *join_only*, #585)."""
     if not text:
         return
     for match in _MEETING_URL_RE.finditer(text):
         url = _normalize_extracted_url(match.group(0))
-        if _is_meeting_url(url):
+        if _is_meeting_url(url) and (not join_only or is_join_url(url)):
             yield url
 
 
 def canonical_meeting_url(
     *texts: str | None,
     fallback: str | None = None,
+    join_only: bool = False,
 ) -> str | None:
-    """Prefer a Teams ``/meet/…`` join URL; else *fallback*; else first meeting URL."""
+    """Prefer a Teams ``/meet/…`` join URL; else *fallback*; else first meeting URL.
+
+    With *join_only*, the last step only considers join URLs (#585).
+    """
     for text in texts:
         if not text:
             continue
@@ -530,7 +575,7 @@ def canonical_meeting_url(
     if isinstance(fallback, str) and fallback.strip():
         return fallback.strip()
     for text in texts:
-        found = find_meeting_url(text)
+        found = find_meeting_url(text, join_only=join_only)
         if found:
             return found
     return None
@@ -587,11 +632,15 @@ def markup_safe_notes(text: str | None) -> str:
     return unwrapped.replace("&", "&amp;")
 
 
-def find_meeting_url(text: str | None) -> str | None:
-    """Return the first Teams/Zoom/Meet/Webex-style URL in *text*."""
+def find_meeting_url(text: str | None, *, join_only: bool = False) -> str | None:
+    """Return the first Teams/Zoom/Meet/Webex-style URL in *text*.
+
+    With *join_only*, links that are not a way to join (a Teams channel, a help
+    page) are skipped, and a later join link is still found (#585).
+    """
     if not text:
         return None
-    for url in iter_meeting_urls(text):
+    for url in iter_meeting_urls(text, join_only=join_only):
         return unquote(url) if "%" in url else url
     return None
 
@@ -609,7 +658,9 @@ class _HrefCollector(HTMLParser):
                 self.hrefs.append(value.strip())
 
 
-def find_meeting_url_in_html(html: str | None) -> str | None:
+def find_meeting_url_in_html(
+    html: str | None, *, join_only: bool = False
+) -> str | None:
     """Prefer meeting URLs from anchor hrefs, then raw HTML text."""
     if not html:
         return None
@@ -620,9 +671,9 @@ def find_meeting_url_in_html(html: str | None) -> str | None:
     except Exception:
         collector.hrefs = []
     for href in collector.hrefs:
-        if _is_meeting_url(href):
+        if _is_meeting_url(href) and (not join_only or is_join_url(href)):
             return href
-    return find_meeting_url(html)
+    return find_meeting_url(html, join_only=join_only)
 
 
 def invite_join_url(invite: dict[str, Any]) -> str | None:
@@ -683,14 +734,19 @@ def _meeting_url_from_bodies(
     subject: str | None,
     body_plain: str | None,
     body_html: str | None,
+    join_only: bool = False,
 ) -> str | None:
     """Find a meeting URL, ignoring quoted history unless *subject* is a forward."""
     if subject_looks_like_forward(subject):
-        return find_meeting_url_in_html(body_html) or find_meeting_url(body_plain)
+        return find_meeting_url_in_html(
+            body_html, join_only=join_only
+        ) or find_meeting_url(body_plain, join_only=join_only)
     if body_html:
         # HTML present: do not fall back to the full plain body (quoted links).
-        return find_meeting_url_in_html(unquoted_html(body_html))
-    return find_meeting_url(unquoted_plain(body_plain))
+        return find_meeting_url_in_html(
+            unquoted_html(body_html), join_only=join_only
+        )
+    return find_meeting_url(unquoted_plain(body_plain), join_only=join_only)
 
 
 def merge_invite_details(
@@ -718,10 +774,13 @@ def merge_invite_details(
     if invite and invite.get("meeting_url"):
         meeting_url = invite["meeting_url"]
     if not meeting_url:
+        # Only a join URL counts: a Teams channel link or a help page in the
+        # body is not a meeting (#585).
         meeting_url = _meeting_url_from_bodies(
             subject=subject,
             body_plain=body_plain,
             body_html=body_html,
+            join_only=True,
         )
 
     extra_texts: list[str | None] = []
@@ -741,6 +800,7 @@ def merge_invite_details(
         meeting_url if isinstance(meeting_url, str) else None,
         *extra_texts,
         fallback=meeting_url if isinstance(meeting_url, str) else None,
+        join_only=True,
     )
 
     if invite is None and meeting_url:
