@@ -23,7 +23,10 @@ import os
 import shutil
 from pathlib import Path
 
-from post.mail.message_list_state import is_trash_or_junk_folder_name
+from post.mail.message_list_state import (
+    is_archive_folder_name,
+    is_trash_or_junk_folder_name,
+)
 
 log = logging.getLogger(__name__)
 
@@ -261,6 +264,56 @@ def index_caught_up(
     if looks_like_summary_echo(server_total, indexed):
         return False
     return indexed >= server_total
+
+
+def local_view_incomplete(
+    folder_name: str | None, summary_count: int, server_total: int
+) -> bool:
+    """True when a search over ``summary_count`` local messages may miss hits (#621).
+
+    Search only sees the local Camel summary. ``server_total`` is the best
+    known server count (-1 when unknown).
+
+    - A known total clearly above the summary: incomplete. Heavy folders keep
+      a grow-only high-water total, which stays above the summary after mail
+      is deleted, so they get a small tolerance (2%, at least 25).
+    - Unknown total: only an empty Archive/Trash/Junk summary counts. Those
+      folders are large and are filled in slowly. An empty ordinary folder is
+      normally just empty.
+    """
+    if summary_count < 0:
+        return False
+    if server_total >= 0:
+        gap = server_total - summary_count
+        if is_trash_or_junk_folder_name(folder_name) or is_archive_folder_name(
+            folder_name
+        ):
+            return gap > max(25, server_total // 50)
+        return gap > 0
+    if is_archive_folder_name(folder_name) or is_trash_or_junk_folder_name(
+        folder_name
+    ):
+        return summary_count == 0
+    return False
+
+
+def incomplete_view_message(folder_labels: list[str]) -> str:
+    """User-facing note for a search that ran over incomplete local folders."""
+    labels = list(dict.fromkeys(label for label in folder_labels if label))
+    if len(labels) == 1:
+        return (
+            f"Results may be incomplete: {labels[0]} has not been fully "
+            "downloaded"
+        )
+    if 1 < len(labels) <= 3:
+        return (
+            f"Results may be incomplete: {', '.join(labels)} have not been "
+            "fully downloaded"
+        )
+    return (
+        f"Results may be incomplete: {len(labels)} folders have not been "
+        "fully downloaded"
+    )
 
 
 def status_total_is_trusted(folder_name: str | None, server_total: int) -> bool:

@@ -327,13 +327,23 @@ class SearchFolderMessagesTests(unittest.TestCase):
                     "search_folder_messages",
                     "acct-1",
                     ["acct-1", "INBOX"],
-                    {"terms": terms, "sync": False, "part": "header"},
+                    {
+                        "terms": terms,
+                        "sync": False,
+                        "part": "header",
+                        "with_coverage": True,
+                    },
                 ),
                 mock.call(
                     "search_folder_messages",
                     "acct-1",
                     ["acct-1", "INBOX"],
-                    {"terms": terms, "sync": False, "part": "body"},
+                    {
+                        "terms": terms,
+                        "sync": False,
+                        "part": "body",
+                        "with_coverage": True,
+                    },
                 ),
             ],
         )
