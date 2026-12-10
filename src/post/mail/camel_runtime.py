@@ -320,21 +320,29 @@ class AccountCamelRuntime:
                 self.account_uid,
                 exit_code,
             )
-            with self._lock:
-                # Ignore stale readers after kill/respawn (#445).
-                if self._proc is not proc:
-                    return
-                self._alive = False
-                for pending in self._pending.values():
-                    pending["msg"] = {
-                        "type": "result",
-                        "ok": False,
-                        "error": "camel helper process exited",
-                        "error_type": "CamelHelperError",
-                    }
-                    pending["event"].set()
-                self._pending.clear()
-            self._fire_died()
+            self._finish_reader(proc)
+
+    def _finish_reader(self, proc: subprocess.Popen) -> None:
+        """Fail pending requests and report death once the reader has stopped.
+
+        Kept out of the ``finally`` block of ``_reader_main`` so it can return
+        early without a ``return`` in ``finally`` (PEP 765, #620).
+        """
+        with self._lock:
+            # Ignore stale readers after kill/respawn (#445).
+            if self._proc is not proc:
+                return
+            self._alive = False
+            for pending in self._pending.values():
+                pending["msg"] = {
+                    "type": "result",
+                    "ok": False,
+                    "error": "camel helper process exited",
+                    "error_type": "CamelHelperError",
+                }
+                pending["event"].set()
+            self._pending.clear()
+        self._fire_died()
 
     def _fire_died(self) -> None:
         """Notify once per helper lifetime (natural exit or kill/timeout, #503)."""
