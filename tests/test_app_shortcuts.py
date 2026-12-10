@@ -14,11 +14,24 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gio", "2.0")
 
-from gi.repository import Adw, Gtk
+from gi.repository import Adw, Gio, Gtk
 
 from post.app import PostApplication
 from post.settings_window import SettingsDialog
 from post.window import MainWindow
+
+
+def _make_test_app() -> PostApplication:
+    """Return an application that never joins a running Post (#566, #603).
+
+    With the real application ID, a Post that is already running owns the name
+    on D-Bus. ``register()`` then makes the test application a remote instance,
+    and attaching a window to a remote instance can crash inside GTK. Making the
+    application non-unique keeps it local.
+    """
+    app = PostApplication()
+    app.set_flags(app.get_flags() | Gio.ApplicationFlags.NON_UNIQUE)
+    return app
 
 
 class AppShortcutAccelTests(unittest.TestCase):
@@ -28,7 +41,7 @@ class AppShortcutAccelTests(unittest.TestCase):
             Gtk.init()
 
     def setUp(self) -> None:
-        self.app = PostApplication()
+        self.app = _make_test_app()
         self.app._install_standard_shortcuts()
 
     def tearDown(self) -> None:
@@ -67,8 +80,9 @@ class SettingsWindowShortcutTests(unittest.TestCase):
             Gtk.init()
 
     def setUp(self) -> None:
-        self.app = PostApplication()
+        self.app = _make_test_app()
         self.app.register()
+        self.assertFalse(self.app.get_is_remote())
         self.parent = Adw.ApplicationWindow(application=self.app)
 
     def tearDown(self) -> None:
