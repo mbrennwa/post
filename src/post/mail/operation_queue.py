@@ -156,24 +156,49 @@ def coalesce_or_enqueue_operation(
     """
     skip = set(skip_ids or ())
     skip.update(list_flush_leased_ids())
-    for queue_id, existing in list_queued_operations():
-        if queue_id in skip:
-            continue
-        if not _operations_match_for_coalesce(existing, operation):
-            continue
-        merged_uids: list[str] = []
-        seen_uids: set[str] = set()
-        for uid in list(existing.message_uids) + list(operation.message_uids):
-            text = str(uid)
-            if not text or text in seen_uids:
-                continue
-            seen_uids.add(text)
-            merged_uids.append(text)
-        existing.message_uids = merged_uids
-        # Rewrite in place so flush order / queue_id stay stable.
-        enqueue_operation(existing, queue_id=queue_id)
-        return queue_id
+    # Walk from the newest operation to the oldest. Merging into an older
+    # operation moves the new UIDs ahead of every newer operation, so stop at
+    # the first operation (in flight or not) that touches one of the same
+    # messages and does not match: mark read, unread, read must stay three
+    # steps, not become "read" then "unread" (#605).
+    wanted = {str(uid) for uid in operation.message_uids if uid}
+    for queue_id, existing in reversed(list_queued_operations()):
+        if queue_id not in skip and _operations_match_for_coalesce(
+            existing, operation
+        ):
+            return _merge_into_queued_operation(queue_id, existing, operation)
+        if _operations_share_messages(existing, operation, wanted):
+            break
     return enqueue_operation(operation)
+
+
+def _operations_share_messages(
+    existing: QueuedOperation, operation: QueuedOperation, wanted: set[str]
+) -> bool:
+    """True when both operations act on a same message in the same folder."""
+    if (
+        existing.account_uid != operation.account_uid
+        or existing.folder_name != operation.folder_name
+    ):
+        return False
+    return any(str(uid) in wanted for uid in existing.message_uids)
+
+
+def _merge_into_queued_operation(
+    queue_id: str, existing: QueuedOperation, operation: QueuedOperation
+) -> str:
+    merged_uids: list[str] = []
+    seen_uids: set[str] = set()
+    for uid in list(existing.message_uids) + list(operation.message_uids):
+        text = str(uid)
+        if not text or text in seen_uids:
+            continue
+        seen_uids.add(text)
+        merged_uids.append(text)
+    existing.message_uids = merged_uids
+    # Rewrite in place so flush order / queue_id stay stable.
+    enqueue_operation(existing, queue_id=queue_id)
+    return queue_id
 
 
 def list_queued_operations() -> list[tuple[str, QueuedOperation]]:
