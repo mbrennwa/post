@@ -18,7 +18,9 @@ gi.require_version("Gtk", "4.0")
 
 from gi.repository import Gdk, Gio, GLib, GObject, Gtk
 
-from post.mail.dnd import MESSAGE_TRANSFER_MIME, MessageTransferPayload, encode_message_transfer
+from post.mail.dnd import MessageTransferPayload
+from post.mail.message_id import parse_message_id
+from post.message_transfer import MessageTransfer
 from post.mail.folders import is_post_outbox_folder, is_sent_folder_name_fallback
 from post.wrap_label import (
     WrappingLabel,
@@ -147,6 +149,28 @@ class VirtualMessageList(Gtk.ScrolledWindow):
         self._drag_account_uid = account_uid
         self._drag_folder_name = folder_name
 
+    @staticmethod
+    def _drag_message_uids(
+        list_keys: list[str], account_uid: str, folder_name: str
+    ) -> list[str]:
+        """Message UIDs for the rows being dragged (#607).
+
+        Rows are keyed ``account\0folder\0uid``; the move needs the UID. Rows
+        from another account or folder (search results) cannot be dragged with
+        the open folder's name, so the drag is refused.
+        """
+        uids: list[str] = []
+        for key in list_keys:
+            parsed = parse_message_id(key)
+            if parsed is None:
+                uids.append(key)
+                continue
+            key_account, key_folder, uid = parsed
+            if key_account != account_uid or key_folder != folder_name:
+                return []
+            uids.append(uid)
+        return uids
+
     def _setup_list_drag_source(self) -> None:
         drag_source = Gtk.DragSource()
         drag_source.set_actions(Gdk.DragAction.MOVE)
@@ -158,7 +182,11 @@ class VirtualMessageList(Gtk.ScrolledWindow):
                 return None
             if is_post_outbox_folder(self._drag_folder_name):
                 return None
-            uids = self.get_selected_uids()
+            uids = self._drag_message_uids(
+                self.get_selected_uids(),
+                self._drag_account_uid,
+                self._drag_folder_name,
+            )
             if not uids:
                 return None
             payload = MessageTransferPayload(
@@ -166,10 +194,7 @@ class VirtualMessageList(Gtk.ScrolledWindow):
                 source_folder=self._drag_folder_name,
                 uids=tuple(uids),
             )
-            return Gdk.ContentProvider.new_for_bytes(
-                MESSAGE_TRANSFER_MIME,
-                GLib.Bytes.new(encode_message_transfer(payload)),
-            )
+            return Gdk.ContentProvider.new_for_value(MessageTransfer(payload))
 
         drag_source.connect("prepare", prepare)
         self._list_view.add_controller(drag_source)
