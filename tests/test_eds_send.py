@@ -276,6 +276,8 @@ class SentCopyAfterSendTests(unittest.TestCase):
         transport = mock.Mock()
         transport.send_to_sync.return_value = (True, False)
         service._get_transport_unlocked = mock.Mock(return_value=transport)
+        # No real timers in tests (#622); see test_622_sent_refresh.
+        service._schedule_sent_refresh_after_send = mock.Mock()
         return service, transport
 
     def _enqueue(self) -> str:
