@@ -489,6 +489,38 @@ class FakeHelperRuntimeTests(unittest.TestCase):
         finally:
             runtime.kill()
 
+    def test_stale_reader_finish_is_ignored(self) -> None:
+        """A reader for a replaced helper must not fail requests or fire died (#445, #620)."""
+        runtime = AccountCamelRuntime(account_uid="acct-a")
+        fired: list[int] = []
+        runtime._on_died = lambda uid: fired.append(1)
+        current = mock.Mock()
+        stale = mock.Mock()
+        runtime._proc = current
+        runtime._alive = True
+        pending = {"event": threading.Event(), "msg": None}
+        runtime._pending["r1"] = pending
+        runtime._finish_reader(stale)
+        self.assertTrue(runtime._alive)
+        self.assertFalse(pending["event"].is_set())
+        self.assertEqual(fired, [])
+        runtime._finish_reader(current)
+        self.assertFalse(runtime._alive)
+        self.assertTrue(pending["event"].is_set())
+        self.assertEqual(pending["msg"]["error_type"], "CamelHelperError")
+        self.assertEqual(fired, [1])
+
+    def test_camel_runtime_compiles_without_syntax_warning(self) -> None:
+        """No return/break/continue leaves a finally block (PEP 765, #620)."""
+        import warnings
+
+        import post.mail.camel_runtime as module
+
+        source = Path(module.__file__).read_text(encoding="utf-8")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            compile(source, module.__file__, "exec")
+
     def test_request_cancel_unblocks_sleep_without_serial(self) -> None:
         """Cancel must free a long call so a following call can run (#482)."""
         import threading
