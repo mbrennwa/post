@@ -1178,6 +1178,9 @@ class MailService:
     _message_wait_listener: Callable[[str, str, str], None] | None = field(
         default=None, init=False, repr=False
     )
+    _outbound_activity_listener: Callable[[bool], None] | None = field(
+        default=None, init=False, repr=False
+    )
     _helper_op_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False
     )
@@ -2550,16 +2553,41 @@ class MailService:
         with self._outbound_sends_cond:
             return self._outbound_sends_in_progress > 0
 
+    def set_outbound_activity_listener(
+        self, callback: Callable[[bool], None] | None
+    ) -> None:
+        """UI callback when sending starts (True) or stops (False), any thread (#618).
+
+        Called when the count of sends in progress goes from 0 to 1 and back to
+        0. The UI uses it to hold a suspend inhibitor while a message is sent.
+        """
+        self._outbound_activity_listener = callback
+
+    def _notify_outbound_activity(self, active: bool) -> None:
+        listener = self._outbound_activity_listener
+        if listener is None:
+            return
+        try:
+            listener(active)
+        except Exception:
+            log.debug("outbound activity listener failed", exc_info=True)
+
     def _begin_outbound_send(self) -> None:
         with self._outbound_sends_cond:
             self._outbound_sends_in_progress += 1
+            started = self._outbound_sends_in_progress == 1
+        if started:
+            self._notify_outbound_activity(True)
 
     def _end_outbound_send(self) -> None:
         with self._outbound_sends_cond:
             if self._outbound_sends_in_progress > 0:
                 self._outbound_sends_in_progress -= 1
-            if self._outbound_sends_in_progress == 0:
+            stopped = self._outbound_sends_in_progress == 0
+            if stopped:
                 self._outbound_sends_cond.notify_all()
+        if stopped:
+            self._notify_outbound_activity(False)
 
     def _reset_outbound_send_counter_after_timeout(self) -> None:
         with self._outbound_sends_cond:
@@ -2571,6 +2599,8 @@ class MailService:
             )
             self._outbound_sends_in_progress = 0
             self._outbound_sends_cond.notify_all()
+        # A stuck counter must never keep the machine awake (#618).
+        self._notify_outbound_activity(False)
 
     def begin_outbound_send(self) -> None:
         self._begin_outbound_send()

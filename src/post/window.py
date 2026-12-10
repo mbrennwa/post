@@ -350,6 +350,8 @@ class MainWindow(Adw.ApplicationWindow):
             self._on_visible_attachments_classified
         )
         self._mail.set_operation_flush_done_callback(self._on_operation_queue_flushed)
+        self._send_inhibit_cookie = 0
+        self._mail.set_outbound_activity_listener(self._on_outbound_activity)
         self._sync_watcher = MailSyncWatcher(
             self._mail,
             on_folder_changed=self._on_sync_folder_changed,
@@ -1243,6 +1245,52 @@ class MainWindow(Adw.ApplicationWindow):
             message_list_width=self._message_list_width,
         )
 
+    def _on_outbound_activity(self, _active: bool) -> None:
+        """Sending started or stopped (any thread); update the suspend inhibitor (#618)."""
+        schedule_on_gtk_main(self._sync_send_inhibitor)
+
+    def _sync_send_inhibitor(self) -> None:
+        """Hold a suspend inhibitor exactly while a send is in progress (#618).
+
+        Follows the service's own count rather than the notification, so late or
+        reordered notifications cannot leave the inhibitor held by mistake.
+        """
+        want = False
+        try:
+            want = bool(self._mail.outbound_sends_pending())
+        except Exception:
+            log.debug("could not read outbound send state", exc_info=True)
+        if want and not self._send_inhibit_cookie:
+            application = self.get_application()
+            if application is None:
+                return
+            try:
+                self._send_inhibit_cookie = int(
+                    application.inhibit(
+                        self,
+                        Gtk.ApplicationInhibitFlags.SUSPEND,
+                        "Sending a message",
+                    )
+                )
+            except Exception:
+                log.debug("could not inhibit suspend while sending", exc_info=True)
+                self._send_inhibit_cookie = 0
+        elif not want:
+            self._release_send_inhibitor()
+
+    def _release_send_inhibitor(self) -> None:
+        cookie = self._send_inhibit_cookie
+        self._send_inhibit_cookie = 0
+        if not cookie:
+            return
+        application = self.get_application()
+        if application is None:
+            return
+        try:
+            application.uninhibit(cookie)
+        except Exception:
+            log.debug("could not release send inhibitor", exc_info=True)
+
     def _on_close_request(self, *_args) -> bool:
         if self._shutdown_in_progress:
             return True
@@ -1486,6 +1534,7 @@ class MainWindow(Adw.ApplicationWindow):
         return False
 
     def _complete_destroy_after_shutdown(self) -> None:
+        self._release_send_inhibitor()
         application = self.get_application()
         self.destroy()
         if application is not None:
