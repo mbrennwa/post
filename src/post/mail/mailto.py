@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from urllib.parse import parse_qsl, unquote, urlparse
+from urllib.parse import unquote, urlparse
 
 
 @dataclass(frozen=True)
@@ -45,6 +45,21 @@ def _split_addresses(value: str) -> list[str]:
     return parts
 
 
+def _parse_query(query: str) -> list[tuple[str, str]]:
+    """Split a mailto: query on ``&`` and ``=``, percent-decoding each part once.
+
+    RFC 6068 does not use HTML form rules: ``+`` is a literal plus, not a space,
+    and the decoded text is not decoded a second time (#600).
+    """
+    pairs: list[tuple[str, str]] = []
+    for field in query.split("&"):
+        if not field:
+            continue
+        key, _sep, value = field.partition("=")
+        pairs.append((unquote(key), unquote(value)))
+    return pairs
+
+
 def parse_mailto_uri(uri: str) -> MailtoCompose:
     """Parse a mailto: URI into compose fields.
 
@@ -65,10 +80,9 @@ def parse_mailto_uri(uri: str) -> MailtoCompose:
     subject = ""
     body = ""
 
-    # keep_blank_values so body= is distinguished from a missing body.
-    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
-        name = unquote(key).strip().lower()
-        decoded = unquote(value)
+    # A blank body= is kept, so it is distinguished from a missing body.
+    for key, decoded in _parse_query(parsed.query):
+        name = key.strip().lower()
         if name == "to":
             to.extend(_split_addresses(decoded))
         elif name == "cc":
