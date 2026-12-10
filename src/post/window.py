@@ -7705,15 +7705,31 @@ class MainWindow(Adw.ApplicationWindow):
             return
         self._open_send_again(list_key)
 
+    def _outbox_queue_id_for_list_key(self, list_key: str) -> str | None:
+        """Outbox queue ID of a list row (#607).
+
+        Rows are keyed ``account\0folder\0uid``; for an Outbox row the UID is
+        the queue ID, and only that is a valid file name for the queue.
+        """
+        parsed = parse_message_id(list_key)
+        queue_id = parsed[2] if parsed is not None else list_key
+        if not queue_id or "\0" in queue_id or "/" in queue_id:
+            return None
+        return queue_id
+
     def _on_message_menu_outbox_edit(self, *_args) -> None:
         if len(self._context_message_uids) != 1 or not self._current_account:
             return
-        self._open_compose_from_outbox(self._context_message_uids[0])
+        queue_id = self._outbox_queue_id_for_list_key(self._context_message_uids[0])
+        if queue_id is not None:
+            self._open_compose_from_outbox(queue_id)
 
     def _on_message_menu_outbox_move_drafts(self, *_args) -> None:
         if len(self._context_message_uids) != 1 or not self._current_account:
             return
-        self._move_outbox_to_drafts(self._context_message_uids[0])
+        queue_id = self._outbox_queue_id_for_list_key(self._context_message_uids[0])
+        if queue_id is not None:
+            self._move_outbox_to_drafts(queue_id)
 
     def _announce_send_now(self, count: int) -> None:
         """Confirm send-now without stealing an active search status (#476)."""
@@ -7729,7 +7745,9 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_message_menu_outbox_send_now(self, *_args) -> None:
         if len(self._context_message_uids) != 1:
             return
-        queue_id = self._context_message_uids[0]
+        queue_id = self._outbox_queue_id_for_list_key(self._context_message_uids[0])
+        if queue_id is None:
+            return
         self._send_delay_scheduler.send_now(queue_id)
         self._announce_send_now(1)
 
@@ -8133,6 +8151,25 @@ class MainWindow(Adw.ApplicationWindow):
             account_uid, source_folder, dest_folder, uids
         )
 
+    def _list_keys_for_uids(
+        self, account_uid: str, folder_name: str, uids: list[str]
+    ) -> list[str]:
+        """List-row keys for message UIDs of one folder (#607).
+
+        Rows loaded from a folder are keyed by MessageId; a row added by UID
+        (a just-saved draft) keeps the bare UID.
+        """
+        keys: list[str] = []
+        for uid in uids:
+            key = format_message_id(account_uid, folder_name, uid)
+            if (
+                self._message_list_view.get_message(key) is None
+                and self._message_list_view.get_message(uid) is not None
+            ):
+                key = uid
+            keys.append(key)
+        return keys
+
     def _move_messages_to_folder(
         self,
         account_uid: str,
@@ -8143,11 +8180,13 @@ class MainWindow(Adw.ApplicationWindow):
         if not uids or source_folder == dest_folder:
             return
 
+        # ``uids`` are message UIDs; list rows are keyed by MessageId (#607).
         uids = list(uids)
+        list_keys = self._list_keys_for_uids(account_uid, source_folder, uids)
         self._clear_move_undo()
         self._suppress_sync_list_reload = (account_uid, source_folder)
         # Undo needs the rows once the move reached the server (#592).
-        rows = self._message_rows_for_move(list(uids), list(uids))
+        rows = self._message_rows_for_move(list(list_keys), list(uids))
 
         def worker() -> None:
             error: Exception | None = None
@@ -8168,7 +8207,7 @@ class MainWindow(Adw.ApplicationWindow):
                 account_uid,
                 source_folder,
                 dest_folder,
-                uids,
+                list_keys,
                 result,
                 error,
             )

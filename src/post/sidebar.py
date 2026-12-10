@@ -21,13 +21,10 @@ from gi.repository import Gdk, Gio, GLib, GObject, Gtk
 from post.mail import MailService
 from post.mail import folder_status_cache
 from post.mail.eds import MailAccount
+from post.message_transfer import MessageTransfer
 from post.folder_dialogs import confirm_action, prompt_folder_name, show_error
 from post.gtk_schedule import schedule_on_gtk_main
-from post.mail.dnd import (
-    MESSAGE_TRANSFER_MIME,
-    decode_message_transfer,
-    validate_message_drop,
-)
+from post.mail.dnd import validate_message_drop
 from post.mail.folders import (
     POST_OUTBOX_FOLDER,
     account_supports_folder_crud,
@@ -2231,8 +2228,10 @@ class MailSidebar:
         if self._on_messages_dropped is None:
             return
 
-        formats = Gdk.ContentFormats.new([MESSAGE_TRANSFER_MIME])
-        drop_target = Gtk.DropTarget.new(formats, Gdk.DragAction.MOVE)
+        # Matched by GType: a target built from a MIME type never accepts (#607).
+        drop_target = Gtk.DropTarget.new(
+            MessageTransfer.__gtype__, Gdk.DragAction.MOVE
+        )
 
         def enter(
             _target: Gtk.DropTarget, _x: float, _y: float
@@ -2250,11 +2249,9 @@ class MailSidebar:
             _y: float,
         ) -> bool:
             row.remove_css_class("drop-highlight")
-            if not isinstance(value, GLib.Bytes):
+            if not isinstance(value, MessageTransfer):
                 return False
-            payload = decode_message_transfer(bytes(value.get_data()))
-            if payload is None:
-                return False
+            payload = value.payload
             account_uid = getattr(row, "account_uid", None)
             folder_name = getattr(row, "folder_name", None)
             if not account_uid or not folder_name:
