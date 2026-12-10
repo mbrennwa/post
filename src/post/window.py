@@ -7990,6 +7990,31 @@ class MainWindow(Adw.ApplicationWindow):
             show_error_toast(self, format_stop_sending_error_toast(failed_labels))
         return False
 
+    def _confirm_permanent_delete(
+        self, count: int, on_confirm: Callable[[], None]
+    ) -> None:
+        """Ask before deleting System Mail messages that cannot be recovered."""
+        noun = "message" if count == 1 else f"{count} messages"
+        dialog = Adw.AlertDialog(
+            heading=f"Delete {noun} permanently?",
+            body=(
+                "System Mail has no Trash folder. "
+                "Deleted messages cannot be recovered."
+            ),
+            close_response="cancel",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("delete", "Delete")
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+
+        def on_response(_dialog: Adw.AlertDialog, response: str) -> None:
+            if response == "delete":
+                on_confirm()
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
     def _move_selected_messages(self, destination: str) -> None:
         uids = self._message_list_view.get_selected_uids()
         if not uids:
@@ -8053,6 +8078,7 @@ class MainWindow(Adw.ApplicationWindow):
         *,
         account_uid: str | None = None,
         folder_name: str | None = None,
+        permanent_confirmed: bool = False,
     ) -> None:
         if not uids:
             return
@@ -8070,12 +8096,37 @@ class MainWindow(Adw.ApplicationWindow):
         if not groups:
             return
 
+        # System Mail has no Trash: Delete removes the message for good (#610).
+        permanent_count = 0
+        if destination == "trash":
+            permanent_count = sum(
+                len(pairs)
+                for (group_account, group_folder), pairs in groups.items()
+                if not is_post_outbox_folder(group_folder)
+                and self._mail.trash_is_permanent(group_account)
+            )
+        if permanent_count and not permanent_confirmed:
+            self._confirm_permanent_delete(
+                permanent_count,
+                lambda: self._move_messages(
+                    destination,
+                    uids,
+                    account_uid=account_uid,
+                    folder_name=folder_name,
+                    permanent_confirmed=True,
+                ),
+            )
+            return
+
         dismiss_popover(self._message_popover)
         self._clear_move_undo()
 
         label = "Trash" if destination == "trash" else "Archive"
         total_messages = sum(len(pairs) for pairs in groups.values())
-        self._set_status(f"Moving {total_messages} message(s) to {label}…")
+        if permanent_count:
+            self._set_status(f"Deleting {total_messages} message(s)…")
+        else:
+            self._set_status(f"Moving {total_messages} message(s) to {label}…")
 
         for (group_account, group_folder), pairs in groups.items():
             list_keys = [list_key for list_key, _message_uid in pairs]
@@ -8829,6 +8880,25 @@ class MainWindow(Adw.ApplicationWindow):
             str(uid) for uid in (result.get("moved_uids") or uids or []) if uid
         ]
         moved_count = len(moved_uids)
+        if destination == "trash" and self._mail.trash_is_permanent(account_uid):
+            # Nothing was kept, so there is nothing to undo (#610).
+            self._clear_move_undo()
+            if result.get("queued"):
+                self._set_status(
+                    self._queued_sync_status(
+                        account_uid,
+                        moved_count,
+                        noun="message",
+                        op_type="move_to_trash",
+                        folder_name=source_folder,
+                    )
+                )
+                self._refresh_status_display()
+            elif moved_count > 1:
+                self._set_status(f"Deleted {moved_count} messages")
+            else:
+                self._set_status("Deleted message")
+            return
         if status_label is None:
             status_label = self._move_status_label(destination, moved_count)
 
