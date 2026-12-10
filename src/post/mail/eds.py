@@ -56,6 +56,7 @@ from .camel_runtime import (
     AccountCamelRuntime,
     CamelHelperBusy,
     CamelHelperError,
+    CamelHelperTimeout,
     CamelRuntimePool,
     camel_helpers_enabled,
 )
@@ -313,6 +314,9 @@ _SEND_MIN_BYTES_PER_SECOND = 16 * 1024
 _SEND_TIMEOUT_MAX_SECONDS = 30 * 60
 # Slack on top of a send for filing the Sent copy and the helper round trip.
 _SEND_CALL_SLACK_SECONDS = _SEND_TIMEOUT_SECONDS + 30.0
+
+# A folder downsync slower than this is logged with its timings (#623).
+_SLOW_DOWNSYNC_SECONDS = 10.0
 
 
 def send_timeout_seconds(size_bytes: int) -> float:
@@ -1572,12 +1576,24 @@ class MailService:
     ) -> dict[str, Any]:
         """Downsync one folder's bodies (30s bound). JSON-safe for helpers (#451)."""
         if camel_helpers_enabled():
-            result = self._camel_helper_call(
-                "offline_downsync_folder",
-                account_uid,
-                [account_uid, folder_name, expression],
-                timeout=OFFLINE_DOWNSYNC_TIMEOUT_SECONDS + 15.0,
-            )
+            try:
+                result = self._camel_helper_call(
+                    "offline_downsync_folder",
+                    account_uid,
+                    [account_uid, folder_name, expression],
+                    timeout=OFFLINE_DOWNSYNC_TIMEOUT_SECONDS + 15.0,
+                )
+            except CamelHelperTimeout:
+                # The helper is killed on this timeout; say which folder it was
+                # working on, so the cause can be found (#623).
+                log.warning(
+                    "Offline downsync hit the helper limit (%.0fs) account=%s "
+                    "folder=%r; the helper was killed",
+                    OFFLINE_DOWNSYNC_TIMEOUT_SECONDS + 15.0,
+                    account_uid[:8],
+                    folder_name,
+                )
+                raise
             return result if isinstance(result, dict) else {"status": "failed"}
         return run_on_mail_thread(
             self._offline_downsync_folder_unlocked,
@@ -1697,6 +1713,7 @@ class MailService:
     ) -> dict[str, Any]:
         from post.preferences import effective_offline_body_sync
 
+        call_started = time.monotonic()
         try:
             folder = self._open_folder_unlocked(account_uid, folder_name)
         except Exception:
@@ -1722,6 +1739,16 @@ class MailService:
             deadline = time.monotonic() + OFFLINE_DOWNSYNC_TIMEOUT_SECONDS
             while not stop_watch.is_set():
                 if time.monotonic() >= deadline:
+                    # Camel may not honour this; the caller kills the helper
+                    # 15 s later if it does not return (#623).
+                    log.warning(
+                        "Offline downsync cancel requested after %.0fs "
+                        "account=%s folder=%r (folder opened in %.1fs)",
+                        OFFLINE_DOWNSYNC_TIMEOUT_SECONDS,
+                        account_uid[:8],
+                        folder_name,
+                        started - call_started,
+                    )
                     chunk_cancellable.cancel()
                     return
                 stop_watch.wait(0.05)
@@ -1769,6 +1796,16 @@ class MailService:
             stop_watch.set()
             watcher.join(timeout=1.0)
             self._clear_helper_op_cancellable(chunk_cancellable)
+            downsync_elapsed = time.monotonic() - started
+            if downsync_elapsed > _SLOW_DOWNSYNC_SECONDS:
+                log.warning(
+                    "Offline downsync slow account=%s folder=%r open=%.1fs "
+                    "downsync=%.1fs",
+                    account_uid[:8],
+                    folder_name,
+                    started - call_started,
+                    downsync_elapsed,
+                )
         return {"status": "ok"}
 
     def _synchronize_folder_message_unlocked(
