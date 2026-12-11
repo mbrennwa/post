@@ -12,6 +12,7 @@ from post.mail.send_errors import (
     SYSTEM_MAIL_EXTERNAL_RECIPIENTS,
     SentCopyNotFiled,
     format_outbox_failure_toast,
+    held_message_reason,
     format_sent_copy_failure_toast,
     is_compose_validation_error,
     is_permanent_send_error,
@@ -194,6 +195,51 @@ class SendErrorMessageTests(unittest.TestCase):
             ),
             "“test” could not be sent. The message is still in Outbox. "
             f"{TOKEN_EXPIRED_FOLDER_MESSAGE}",
+        )
+
+
+    def test_held_message_reason_is_not_stale(self) -> None:
+        generic = (
+            "The message could not be sent. "
+            "Check your account settings and try again."
+        )
+        retry = "Use Send Now in Outbox to try again."
+        too_large = "This message is too large to send."
+        for stored, turned_off, expected in (
+            (generic, False, retry),
+            (None, False, retry),
+            (too_large, False, too_large),
+            (
+                generic,
+                True,
+                "The account is turned off. Turn it on, then use Send Now in Outbox.",
+            ),
+        ):
+            with self.subTest(stored=stored, turned_off=turned_off):
+                self.assertEqual(
+                    held_message_reason(stored, account_turned_off=turned_off),
+                    expected,
+                )
+
+    def test_outbox_failure_toast_names_the_account(self) -> None:
+        self.assertEqual(
+            format_outbox_failure_toast(
+                "The message could not be sent. "
+                "Check your account settings and try again.",
+                subject="Hello",
+                account="me@example.com",
+            ),
+            "“Hello” could not be sent. The message is still in Outbox for "
+            "me@example.com. Check your account settings and try again.",
+        )
+        self.assertEqual(
+            format_outbox_failure_toast(
+                "This message is too large to send.",
+                count=2,
+                account="me@example.com and work@example.com",
+            ),
+            "2 messages could not be sent. They are still in Outbox for "
+            "me@example.com and work@example.com. It is too large to send.",
         )
 
 

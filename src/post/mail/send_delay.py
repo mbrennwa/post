@@ -29,7 +29,7 @@ from .send_errors import (
     SendDeferred,
     SendQueued,
     SentCopyNotFiled,
-    format_outbound_item_label,
+    format_outbound_notice,
     format_outbox_failure_toast,
     format_sent_copy_failure_toast,
     is_permanent_send_error,
@@ -160,12 +160,17 @@ class OutboundSendDelayScheduler:
                 format_sent_copy_failure_toast(
                     subject=message.subject,
                     to=message.to,
+                    account=self._mail.account_label(message.account_uid),
                 )
             )
         except SendQueued as exc:
             log.debug("Delayed send deferred for outbox item %s", queue_id)
-            label = format_outbound_item_label(message.subject, message.to)
-            text = f"{label}: {exc.user_message}"
+            text = format_outbound_notice(
+                exc.user_message,
+                subject=message.subject,
+                to=message.to,
+                account=self._mail.account_label(message.account_uid),
+            )
             if isinstance(exc, SendDeferred):
                 self._notify_send_error_idle(text)
             elif self._on_send_queued is not None:
@@ -189,6 +194,7 @@ class OutboundSendDelayScheduler:
                             user_send_error_message(exc),
                             subject=queued.subject,
                             to=queued.to,
+                            account=self._mail.account_label(queued.account_uid),
                         )
                     )
             elif is_permanent_send_error(exc):
@@ -208,6 +214,7 @@ class OutboundSendDelayScheduler:
                             reason,
                             subject=message.subject,
                             to=message.to,
+                            account=self._mail.account_label(message.account_uid),
                         )
                     )
             else:

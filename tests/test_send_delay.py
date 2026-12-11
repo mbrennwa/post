@@ -26,6 +26,7 @@ def _run_idle_add(func, *args):
 class DelayedSendErrorTests(unittest.TestCase):
     def test_permanent_error_parks_and_toasts(self) -> None:
         mail = mock.Mock()
+        mail.account_label.return_value = "me@example.com"
         mail.deliver_outbound_queue_item.side_effect = SendError(
             "This message is too large to send."
         )
@@ -55,11 +56,12 @@ class DelayedSendErrorTests(unittest.TestCase):
         self.assertTrue(is_outbound_parked(parked))
         self.assertEqual(len(errors), 1)
         self.assertIn("too large to send", errors[0])
-        self.assertIn("still in Outbox", errors[0])
+        self.assertIn("still in Outbox for me@example.com.", errors[0])
         self.assertIn("Hello", errors[0])
 
     def test_sign_in_error_toasts_without_parking(self) -> None:
         mail = mock.Mock()
+        mail.account_label.return_value = "me@example.com"
         mail.deliver_outbound_queue_item.side_effect = SendError(
             "Sign-in expired — open Settings → Online Accounts to reconnect."
         )
@@ -92,11 +94,12 @@ class DelayedSendErrorTests(unittest.TestCase):
         )
         self.assertEqual(len(errors), 1)
         self.assertIn("Sign-in expired", errors[0])
-        self.assertIn("still in Outbox", errors[0])
+        self.assertIn("still in Outbox for me@example.com.", errors[0])
         self.assertIn("Hello", errors[0])
 
     def test_filing_failure_toasts_without_parking(self) -> None:
         mail = mock.Mock()
+        mail.account_label.return_value = "me@example.com"
         mail.deliver_outbound_queue_item.side_effect = SentCopyNotFiled(
             "The message was sent, but a copy could not be saved in Sent. "
             "It is still in Outbox."
@@ -128,6 +131,7 @@ class DelayedSendErrorTests(unittest.TestCase):
         self.assertEqual(loaded.send_error, None)
         self.assertEqual(len(errors), 1)
         self.assertIn("was sent", errors[0])
+        self.assertIn("still in Outbox for me@example.com.", errors[0])
         self.assertNotIn("could not be sent", errors[0])
 
     def test_send_now_retries_parked_item(self) -> None:

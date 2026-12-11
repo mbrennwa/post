@@ -108,6 +108,7 @@ from .io_thread import get_mail_io_thread, is_mail_io_thread, run_on_mail_thread
 from .outbox_lock import OUTBOX_ITEM_BUSY, OutboxLock
 from .queue_attachments import MissingQueuedAttachment
 from .send_errors import (
+    ACCOUNT_TURNED_OFF,
     MESSAGE_QUEUED,
     SENT_COPY_NOT_SAVED,
     SYSTEM_MAIL_EXTERNAL_RECIPIENTS,
@@ -3547,38 +3548,11 @@ class MailService:
                 if evolution_local_pref is None and hide_empty_builtin_local:
                     continue
             mail_ext = source.get_extension("Mail Account")
-            backend = mail_ext.get_backend_name()
-            if backend in _SKIP_BACKENDS:
+            if mail_ext.get_backend_name() in _SKIP_BACKENDS:
                 continue
             if not should_list_local_account(source):
                 continue
-            email = None
-            identity_uid = mail_ext.get_identity_uid()
-            from_name = None
-            from_address = None
-            transport_uid = None
-            if identity_uid:
-                identity = self.registry.ref_source(identity_uid)
-                if identity and identity.has_extension("Mail Identity"):
-                    ident = identity.get_extension("Mail Identity")
-                    from_name = ident.get_name()
-                    from_address = ident.get_address()
-                    email = from_address
-                    if identity.has_extension("Mail Submission"):
-                        submission = identity.get_extension("Mail Submission")
-                        transport_uid = submission.get_transport_uid()
-            accounts.append(
-                MailAccount(
-                    uid=source.get_uid(),
-                    name=source.get_display_name(),
-                    email=email,
-                    backend=backend,
-                    identity_uid=identity_uid,
-                    from_name=from_name,
-                    from_address=from_address,
-                    transport_uid=transport_uid,
-                )
-            )
+            accounts.append(self._mail_account_from_source(source))
 
         order = {
             "microsoft365": 0,
@@ -3592,6 +3566,34 @@ class MailService:
         accounts.sort(key=lambda a: (order.get(a.backend or "", 99), a.name))
         self._accounts_by_uid = {account.uid: account for account in accounts}
         return accounts
+
+    def _mail_account_from_source(self, source: Any) -> MailAccount:
+        mail_ext = source.get_extension("Mail Account")
+        email = None
+        identity_uid = mail_ext.get_identity_uid()
+        from_name = None
+        from_address = None
+        transport_uid = None
+        if identity_uid:
+            identity = self.registry.ref_source(identity_uid)
+            if identity and identity.has_extension("Mail Identity"):
+                ident = identity.get_extension("Mail Identity")
+                from_name = ident.get_name()
+                from_address = ident.get_address()
+                email = from_address
+                if identity.has_extension("Mail Submission"):
+                    submission = identity.get_extension("Mail Submission")
+                    transport_uid = submission.get_transport_uid()
+        return MailAccount(
+            uid=source.get_uid(),
+            name=source.get_display_name(),
+            email=email,
+            backend=mail_ext.get_backend_name(),
+            identity_uid=identity_uid,
+            from_name=from_name,
+            from_address=from_address,
+            transport_uid=transport_uid,
+        )
 
     def list_sendable_accounts(self) -> list[MailAccount]:
         return [account for account in self.list_accounts() if account.can_send]
@@ -3611,6 +3613,36 @@ class MailService:
             if candidate.uid == account_uid:
                 return candidate
         raise ValueError(f"Unknown mail account: {account_uid}")
+
+    def account_label(self, account_uid: str) -> str | None:
+        """The account's display name, also when the account is turned off."""
+        try:
+            try:
+                return self.get_account(account_uid).display_label
+            except ValueError:
+                source = self.registry.ref_source(account_uid)
+                if source is None or not source.has_extension("Mail Account"):
+                    return None
+                return self._mail_account_from_source(source).display_label
+        except Exception:
+            # The label only adds detail to a message that must still be shown.
+            log.warning("Could not look up account %s", account_uid, exc_info=True)
+            return None
+
+    def account_is_turned_off(self, account_uid: str) -> bool:
+        """True when the account still exists but is disabled."""
+        source = self.registry.ref_source(account_uid)
+        return source is not None and not self.registry.check_enabled(source)
+
+    def account_labels(self, account_uids: Iterable[str]) -> str | None:
+        """The distinct account names, joined for use in a sentence."""
+        labels = [self.account_label(uid) for uid in dict.fromkeys(account_uids)]
+        # Naming only some of the accounts would be misleading.
+        if not labels or None in labels:
+            return None
+        if len(labels) == 1:
+            return labels[0]
+        return f"{', '.join(labels[:-1])} and {labels[-1]}"
 
     def _call_without_service_lock(self, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
         """Run ``func`` with ``_lock`` fully released (all re-entrant levels).
@@ -4409,6 +4441,8 @@ class MailService:
         for account_uid in sorted(budgets):
             if not self.account_may_contact_server(account_uid):
                 continue
+            if retry_only and self.account_is_turned_off(account_uid):
+                continue
             timeout = max(120.0, budgets[account_uid])
             # The sends run in the helper. Count them here, so that quitting
             # waits for them instead of cutting a send off (#604).
@@ -4424,7 +4458,9 @@ class MailService:
             except CamelHelperError as exc:
                 if exc.error_type == "SentCopyNotFiled":
                     if error_message is None:
-                        error_message = SENT_COPY_NOT_SAVED
+                        error_message = format_sent_copy_failure_toast(
+                            account=self.account_label(account_uid)
+                        )
                         failed_account_uid = account_uid
                     continue
                 log.warning(
@@ -4434,6 +4470,9 @@ class MailService:
                 )
                 if error_message is None:
                     error_message = user_send_error_message(exc)
+                    label = self.account_label(account_uid)
+                    if label:
+                        error_message = f"{label}: {error_message}"
                     failed_account_uid = account_uid
                 continue
             finally:
@@ -4911,6 +4950,11 @@ class MailService:
         if queue_id:
             log.debug("Sending outbox item %s", queue_id)
 
+        if self.account_is_turned_off(account_uid):
+            # Not a failure of the message: it goes out with a timed retry once
+            # the account is on again (#642).
+            self._set_outbound_retry(queue_id, True)
+            raise SendDeferred(ACCOUNT_TURNED_OFF)
         account = self.get_account(account_uid)
         from_address = account.from_address or account.email
         if not from_address:
@@ -5338,6 +5382,7 @@ class MailService:
         first_park_reason: str | None = None
         first_park_subject: str | None = None
         first_park_to: list[str] | None = None
+        parked_account_uids: list[str] = []
         sign_in_required = False
         skip_accounts: set[str] = set()
         timed_out_by_account: dict[str, int] = {}
@@ -5398,11 +5443,14 @@ class MailService:
                         error_message = format_sent_copy_failure_toast(
                             subject=queued.subject,
                             to=queued.to,
+                            account=self.account_label(queued.account_uid),
                         )
                         failed_account_uid = queued.account_uid
                     continue
                 except SendDeferred:
                     # The server answered, so later messages may still go out.
+                    # (Or the account is off, and each message is marked for a
+                    # retry.)
                     continue
                 except SendTimedOut:
                     # A large message can time out where smaller ones do not,
@@ -5443,6 +5491,7 @@ class MailService:
                             reason,
                         )
                         parked_count += 1
+                        parked_account_uids.append(queued.account_uid)
                         if first_park_reason is None:
                             first_park_reason = reason
                             first_park_subject = queued.subject
@@ -5479,6 +5528,7 @@ class MailService:
                             reason,
                         )
                         parked_count += 1
+                        parked_account_uids.append(queued.account_uid)
                         if first_park_reason is None:
                             first_park_reason = reason
                             first_park_subject = queued.subject
@@ -5499,6 +5549,7 @@ class MailService:
                 count=parked_count,
                 subject=first_park_subject,
                 to=first_park_to,
+                account=self.account_labels(parked_account_uids),
             )
         return FlushSendQueueResult(
             sent=sent,

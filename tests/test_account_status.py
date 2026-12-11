@@ -297,6 +297,55 @@ class FlushSendQueueResultTests(unittest.TestCase):
         park.assert_called_once_with("q1", "This message is too large to send.")
         self.assertEqual(service._send_message_unlocked.call_count, 2)
 
+    def test_flush_names_the_accounts_of_held_messages(self) -> None:
+        service = MailService(registry=mock.Mock())
+        service.account_label = mock.Mock(side_effect=lambda uid: f"{uid}@example.com")
+        items = [("q1", self._queued("acct-1")), ("q2", self._queued("acct-2"))]
+
+        with self._flush_patches(items):
+            service._send_message_unlocked = mock.Mock(
+                side_effect=SendError("This message is too large to send.")
+            )
+            result = service._flush_send_queue_unlocked(force=True)
+
+        self.assertEqual(result.parked_count, 2)
+        self.assertIn(
+            "still in Outbox for acct-1@example.com and acct-2@example.com.",
+            result.error_message or "",
+        )
+
+    def _service_with_disabled_account(self) -> MailService:
+        source = mock.Mock()
+        source.get_uid.return_value = "acct-1"
+        source.get_display_name.return_value = "off@example.com"
+        source.get_extension.return_value.get_identity_uid.return_value = None
+        registry = mock.Mock()
+        registry.list_enabled.return_value = []
+        registry.ref_source.side_effect = {"acct-1": source}.get
+        registry.check_enabled.return_value = False
+        return MailService(registry=registry)
+
+    def test_label_of_a_disabled_account(self) -> None:
+        service = self._service_with_disabled_account()
+
+        self.assertEqual(service.account_label("acct-1"), "off@example.com")
+        self.assertTrue(service.account_is_turned_off("acct-1"))
+        self.assertIsNone(service.account_label("removed"))
+        self.assertFalse(service.account_is_turned_off("removed"))
+
+    def test_account_labels(self) -> None:
+        service = MailService(registry=mock.Mock())
+        names = {"a": "a@example.com", "b": "b@example.com", "c": "c@example.com"}
+        service.account_label = mock.Mock(side_effect=names.get)
+
+        self.assertEqual(service.account_labels(["a", "a"]), "a@example.com")
+        self.assertEqual(
+            service.account_labels(["a", "b", "c"]),
+            "a@example.com, b@example.com and c@example.com",
+        )
+        self.assertIsNone(service.account_labels(["a", "gone"]))
+        self.assertIsNone(service.account_labels([]))
+
     def test_flush_skips_rest_of_account_on_sign_in(self) -> None:
         service = MailService(registry=mock.Mock())
         first = self._queued("acct-1")

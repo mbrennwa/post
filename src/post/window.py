@@ -112,6 +112,7 @@ from post.mail.draft_queue import (
 )
 from post.mail.outbox_lock import OUTBOX_ITEM_BUSY, OutboxLock
 from post.mail.send_delay import OutboundSendDelayScheduler
+from post.mail.send_errors import ACCOUNT_TURNED_OFF, held_message_reason
 from post.mail.fetch_policy import download_note
 from post.mail.network_errors import (
     format_attachment_error,
@@ -138,6 +139,7 @@ from post.mail.send_queue import (
     format_stop_sending_toast,
     has_pending_send_delay,
     is_outbound_due_for_retry,
+    is_outbound_parked,
     list_parked_outbound_messages,
     list_pending_delayed_outbound_messages,
     list_queued_messages,
@@ -987,14 +989,24 @@ class MainWindow(Adw.ApplicationWindow):
             self._parked_startup_reminded = True
             return False
         if not self._parked_startup_reminded:
-            parked = list_parked_outbound_messages()
+            # Messages of an account that is turned off wait without an error,
+            # and their Outbox is not in the sidebar, so mention them too.
+            parked = [
+                entry
+                for entry in list_queued_outbound_messages()
+                if is_outbound_parked(entry[1])
+                or self._mail.account_is_turned_off(entry[1].account_uid)
+            ]
             if parked:
                 first = parked[0][1]
                 message = format_parked_startup_toast(
                     len(parked),
-                    first.send_error,
+                    self._parked_reason(first),
                     subject=first.subject,
                     to=first.to,
+                    account=self._mail.account_labels(
+                        item.account_uid for _queue_id, item in parked
+                    ),
                 )
                 show_error_toast(self, message)
                 self._set_status(message)
@@ -1448,12 +1460,26 @@ class MainWindow(Adw.ApplicationWindow):
 
             self._mail.submit_interactive("flush_send_queue_before_quit", worker)
 
+    def _parked_reason(self, message: QueuedOutboundMessage) -> str:
+        turned_off = self._mail.account_is_turned_off(message.account_uid)
+        if turned_off and not is_outbound_parked(message):
+            return ACCOUNT_TURNED_OFF
+        return held_message_reason(
+            message.send_error, account_turned_off=turned_off
+        )
+
     def _prompt_parked_before_close(
         self,
         parked: list[tuple[str, QueuedOutboundMessage]],
     ) -> None:
         count = len(parked)
         first = parked[0][1] if parked else None
+        # The Outbox of an account that is turned off cannot be opened.
+        reviewable = [
+            entry
+            for entry in parked
+            if not self._mail.account_is_turned_off(entry[1].account_uid)
+        ]
         dialog = Adw.AlertDialog(
             heading=format_parked_close_heading(
                 count,
@@ -1462,20 +1488,29 @@ class MainWindow(Adw.ApplicationWindow):
             ),
             body=format_parked_close_body(
                 count,
-                first.send_error if first else None,
+                self._parked_reason(first) if first else None,
                 subject=first.subject if first else None,
                 to=first.to if first else None,
+                account=self._mail.account_labels(
+                    item.account_uid for _queue_id, item in parked
+                ),
+                can_review=bool(reviewable),
             ),
             close_response="cancel",
         )
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("quit", "Quit Anyway")
-        dialog.add_response("review", "Review in Outbox")
         dialog.set_response_appearance("quit", Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.set_response_appearance("review", Adw.ResponseAppearance.SUGGESTED)
-        dialog.set_default_response("review")
+        if reviewable:
+            dialog.add_response("review", "Review in Outbox")
+            dialog.set_response_appearance(
+                "review", Adw.ResponseAppearance.SUGGESTED
+            )
+            dialog.set_default_response("review")
+        else:
+            dialog.set_default_response("cancel")
         self._parked_send_close_dialog = dialog
-        dialog.connect("response", self._on_parked_close_response, parked)
+        dialog.connect("response", self._on_parked_close_response, reviewable)
         dialog.present(self)
 
     def _on_parked_close_response(
