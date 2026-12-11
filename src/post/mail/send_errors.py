@@ -66,6 +66,10 @@ _GENERIC_SEND_FAILED = (
     "The message could not be sent. Check your account settings and try again."
 )
 
+ACCOUNT_TURNED_OFF = (
+    "The account is turned off. Post will send your mail when you turn it on."
+)
+
 _MESSAGE_TOO_LARGE = "This message is too large to send."
 
 _TOAST_SUBJECT_MAX = 48
@@ -282,6 +286,39 @@ def name_outbound_in_reason(
     return f"{label}: {text}"
 
 
+def held_message_reason(reason: str | None, *, account_turned_off: bool) -> str:
+    """What to say now about a message that was held earlier.
+
+    The stored reason dates from the failed send. Advice about the account may
+    no longer apply, and held messages are not retried by themselves (#642).
+    """
+    if account_turned_off:
+        return "The account is turned off. Turn it on, then use Send Now in Outbox."
+    text = (reason or "").strip()
+    if text in ("", _GENERIC_SEND_FAILED):
+        return "Use Send Now in Outbox to try again."
+    return text
+
+
+def _outbox_name(account: str | None) -> str:
+    """'Outbox', with the account it belongs to when that is known."""
+    return f"Outbox for {account}" if account else "Outbox"
+
+
+def format_outbound_notice(
+    text: str,
+    *,
+    subject: str | None = None,
+    to: Sequence[str] | None = None,
+    account: str | None = None,
+) -> str:
+    """Put the item and its account in front of a notice about one message."""
+    label = format_outbound_item_label(subject, to)
+    if account:
+        label = f"{label} ({account})"
+    return f"{label}: {text}"
+
+
 def _outbox_failure_action(reason: str) -> str:
     """Actionable detail for an Outbox failure toast (why / what to do next)."""
     text = (reason or "").strip() or _GENERIC_SEND_FAILED
@@ -309,13 +346,19 @@ def format_sent_copy_failure_toast(
     *,
     subject: str | None = None,
     to: Sequence[str] | None = None,
+    account: str | None = None,
 ) -> str:
     """Toast when SMTP succeeded and the Sent copy was not stored."""
     if subject or to:
         label = format_outbound_item_label(subject, to)
         return (
             f"{label} was sent, but a copy could not be saved in Sent. "
-            "The message is still in Outbox."
+            f"The message is still in {_outbox_name(account)}."
+        )
+    if account:
+        return (
+            "The message was sent, but a copy could not be saved in Sent. "
+            f"It is still in {_outbox_name(account)}."
         )
     return SENT_COPY_NOT_SAVED
 
@@ -326,23 +369,26 @@ def format_outbox_failure_toast(
     count: int = 1,
     subject: str | None = None,
     to: Sequence[str] | None = None,
+    account: str | None = None,
 ) -> str:
     """Outbox send-failure toast: could not send, still in Outbox, then what to do.
 
     Order is fixed (#488): (1) named failure, (2) still in Outbox, (3) action/reason.
+    *account* is the display label of the account whose Outbox has the message.
     """
     text = (reason or "").strip() or _GENERIC_SEND_FAILED
     if "could not be sent" in text.lower() and "still in Outbox" in text:
         return text
 
     action = _outbox_failure_action(text)
+    outbox = _outbox_name(account)
     if count > 1:
-        lead = f"{count} messages could not be sent. They are still in Outbox."
+        lead = f"{count} messages could not be sent. They are still in {outbox}."
     elif subject is not None or to:
         label = format_outbound_item_label(subject, to)
-        lead = f"{label} could not be sent. The message is still in Outbox."
+        lead = f"{label} could not be sent. The message is still in {outbox}."
     else:
-        lead = "Message could not be sent. The message is still in Outbox."
+        lead = f"Message could not be sent. The message is still in {outbox}."
     return f"{lead} {action}"
 
 

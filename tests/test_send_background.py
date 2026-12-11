@@ -47,7 +47,9 @@ class RunOutboundSendTests(unittest.TestCase):
         self.status_messages: list[str] = []
         self.set_status = self.status_messages.append
         self.mail = mock.Mock()
-        self.mail.get_account.return_value = mock.Mock(from_name="Alice")
+        self.mail.get_account.return_value = mock.Mock(
+            from_name="Alice", display_label="me@example.com"
+        )
 
         def _run_named(_name, func, /, *args, **kwargs):
             func(*args, **kwargs)
@@ -123,7 +125,8 @@ class RunOutboundSendTests(unittest.TestCase):
 
         show_error_toast.assert_called_once_with(
             parent,
-            "“Hello” could not be sent. The message is still in Outbox. SMTP failed",
+            "“Hello” could not be sent. The message is still in Outbox for "
+            "me@example.com. SMTP failed",
         )
         self.assertEqual(self.status_messages, [])
         outbox_changed.assert_called()
@@ -263,7 +266,7 @@ class RunOutboundSendTests(unittest.TestCase):
         toast = show_error_toast.call_args.args[1]
         self.assertIn("Sign-in expired", toast)
         self.assertIn("Hello", toast)
-        self.assertIn("still in Outbox", toast)
+        self.assertIn("still in Outbox for me@example.com", toast)
         outbox_changed.assert_called()
 
 

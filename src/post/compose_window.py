@@ -90,6 +90,7 @@ from post.mail.send_errors import (
     SendError,
     SendQueued,
     SentCopyNotFiled,
+    format_outbound_notice,
     format_outbox_failure_toast,
     format_sent_copy_failure_toast,
     is_permanent_send_error,
@@ -210,6 +211,8 @@ class OutboundSendRequest:
     # The account holding the draft; From may have been changed since.
     draft_account_uid: str | None = None
     queue_id: str | None = None
+    # Names the account in error messages; set by run_outbound_send.
+    account_label: str | None = None
     send_immediately: bool = False
     # Held by the composer while it edits an Outbox item. Without it,
     # run_outbound_send takes the item's lock itself (#604).
@@ -324,7 +327,9 @@ def _run_outbound_send_worker(
         if draft_left and on_draft_saved is not None:
             GLib.idle_add(_notify_draft_removed, on_draft_saved, request)
 
-        request_with_id = replace(request, queue_id=queue_id)
+        request_with_id = replace(
+            request, queue_id=queue_id, account_label=account.display_label
+        )
         if on_outbox_changed is not None:
             GLib.idle_add(_notify_outbox_changed, on_outbox_changed)
 
@@ -370,7 +375,16 @@ def _run_outbound_send_worker(
             if on_outbox_changed is not None:
                 GLib.idle_add(_notify_outbox_changed, on_outbox_changed)
             if isinstance(exc, SendDeferred) and parent is not None:
-                GLib.idle_add(_show_send_error_toast, parent, exc.user_message)
+                GLib.idle_add(
+                    _show_send_error_toast,
+                    parent,
+                    format_outbound_notice(
+                        exc.user_message,
+                        subject=request.subject,
+                        to=request.to,
+                        account=account.display_label,
+                    ),
+                )
             GLib.idle_add(
                 _finish_outbound_send,
                 parent,
@@ -494,7 +508,9 @@ def _finish_outbound_send(
     if error is not None:
         if isinstance(error, SentCopyNotFiled):
             message = format_sent_copy_failure_toast(
-                subject=request.subject, to=request.to
+                subject=request.subject,
+                to=request.to,
+                account=request.account_label,
             )
         else:
             message = user_send_error_message(error)
@@ -506,7 +522,10 @@ def _finish_outbound_send(
                     pass
             # Name the item and Outbox for all send failures, including sign-in (#488).
             message = format_outbox_failure_toast(
-                message, subject=request.subject, to=request.to
+                message,
+                subject=request.subject,
+                to=request.to,
+                account=request.account_label,
             )
         if parent is not None:
             show_error_toast(parent, message)

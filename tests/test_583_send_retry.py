@@ -18,7 +18,8 @@ gi.require_version("Camel", "1.2")
 from gi.repository import Adw, Camel, Gio, GLib
 
 from post.compose_window import OutboundSendRequest, run_outbound_send
-from post.mail.eds import MailService
+from post.mail.camel_runtime import CamelHelperError
+from post.mail.eds import FlushSendQueueResult, MailService
 from post.mail.network_errors import is_sign_in_required_error
 from post.mail.send_delay import OutboundSendDelayScheduler
 from post.mail.send_errors import (
@@ -354,6 +355,63 @@ class DeliveryTests(_OutboxCase):
 
 
 class RetryScheduleTests(_OutboxCase):
+    def test_message_waits_while_its_account_is_turned_off(self) -> None:
+        queue_id = self._enqueue()
+        service = MailService(registry=mock.Mock())
+        service.account_is_turned_off = mock.Mock(return_value=True)
+
+        result = service._flush_send_queue_unlocked()
+
+        self.assertEqual((result.sent, result.parked_count), (0, 0))
+        message = load_queued_outbound_message(queue_id)
+        self.assertIsNone(message.send_error)
+        # The timed retry sends it once the account is on again.
+        self.assertTrue(is_outbound_due_for_retry(message))
+
+    def test_timed_retry_skips_an_account_that_is_turned_off(self) -> None:
+        set_outbound_retry_pending(self._enqueue(), True)
+        service = MailService(registry=mock.Mock())
+        service.account_may_contact_server = mock.Mock(return_value=True)
+        service._camel_helper_call = mock.Mock(return_value={})
+        service.account_is_turned_off = mock.Mock(return_value=True)
+
+        service._flush_send_queue_via_helpers(force=False, retry_only=True)
+        service._camel_helper_call.assert_not_called()
+
+        service.account_is_turned_off.return_value = False
+        service._flush_send_queue_via_helpers(force=False, retry_only=True)
+        service._camel_helper_call.assert_called_once()
+
+    def test_startup_reminder_mentions_mail_of_a_turned_off_account(self) -> None:
+        self._enqueue()
+        toast = self._patch("post.window.show_error_toast")
+        window = mock.Mock(_parked_startup_reminded=False)
+        window._mail.account_is_turned_off.return_value = True
+        window._mail.account_labels.return_value = "me@example.com"
+        window._parked_reason = lambda item: MainWindow._parked_reason(window, item)
+
+        MainWindow._on_send_queue_flushed(window, FlushSendQueueResult(sent=0))
+
+        text = toast.call_args.args[1]
+        self.assertIn("Outbox for me@example.com. The account is turned off.", text)
+        self.assertIn("Post will send your mail when you turn it on", text)
+
+    def test_helper_failure_names_the_account(self) -> None:
+        self._enqueue()
+        service = MailService(registry=mock.Mock())
+        service.account_may_contact_server = mock.Mock(return_value=True)
+        service.account_label = mock.Mock(return_value="me@example.com")
+        for error_type, expected in (
+            ("SentCopyNotFiled", "still in Outbox for me@example.com."),
+            ("RuntimeError", "me@example.com: "),
+        ):
+            with self.subTest(error_type):
+                service._camel_helper_call = mock.Mock(
+                    side_effect=CamelHelperError("failed", error_type=error_type)
+                )
+                result = service._flush_send_queue_via_helpers(force=True)
+                self.assertIn(expected, result.error_message or "")
+
     def test_held_items_are_not_retried(self) -> None:
         queue_id = self._enqueue()
         set_outbound_retry_pending(queue_id, True)
@@ -424,6 +482,7 @@ class NoticeTests(_OutboxCase):
         self._patch("post.mail.send_delay.GLib.idle_add", side_effect=_run_idle_add)
         self._patch("post.compose_window.GLib.idle_add", side_effect=_run_idle_add)
         self.mail = mock.Mock()
+        self.mail.account_label.return_value = "me@example.com"
         self.errors: list[str] = []
         self.notices: list[str] = []
         self.scheduler = OutboundSendDelayScheduler(
@@ -437,7 +496,7 @@ class NoticeTests(_OutboxCase):
 
         self.scheduler._deliver_worker(self._enqueue())
 
-        self.assertEqual(self.notices, [f"“Hello”: {MESSAGE_QUEUED}"])
+        self.assertEqual(self.notices, [f"“Hello” (me@example.com): {MESSAGE_QUEUED}"])
         self.assertEqual(self.errors, [])
 
     def test_delayed_send_shows_why_it_was_postponed(self) -> None:
@@ -445,13 +504,15 @@ class NoticeTests(_OutboxCase):
 
         self.scheduler._deliver_worker(self._enqueue())
 
-        self.assertEqual(self.errors, ["“Hello”: Greylisted"])
+        self.assertEqual(self.errors, ["“Hello” (me@example.com): Greylisted"])
 
     def test_compose_shows_why_a_send_was_postponed(self) -> None:
         self._patch("post.compose_window.get_send_delay_seconds", return_value=0)
         toast = self._patch("post.compose_window.show_error_toast")
         self.mail.deliver_outbound_queue_item.side_effect = SendDeferred("Greylisted")
-        self.mail.get_account.return_value = mock.Mock(from_name="A")
+        self.mail.get_account.return_value = mock.Mock(
+            from_name="A", display_label="me@example.com"
+        )
         self.mail.submit_interactive = lambda _name, func, /, *a, **k: func(*a, **k)
         set_status = mock.Mock()
         parent = mock.Mock()
@@ -472,7 +533,9 @@ class NoticeTests(_OutboxCase):
             ),
         )
 
-        toast.assert_called_once_with(parent, "Greylisted")
+        toast.assert_called_once_with(
+            parent, "“Hello” (me@example.com): Greylisted"
+        )
         set_status.assert_called_once_with("Greylisted")
 
     def test_new_errors_cross_the_helper_boundary(self) -> None:

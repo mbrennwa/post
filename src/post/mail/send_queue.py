@@ -593,8 +593,13 @@ def format_parked_close_body(
     *,
     subject: str | None = None,
     to: Sequence[str] | None = None,
+    account: str | None = None,
+    can_review: bool = True,
 ) -> str:
-    """Quit-dialog body: name the failure and warn that quitting forgets it."""
+    """Quit-dialog body: name the failure and warn that quitting forgets it.
+
+    *can_review* is False when no Outbox with a blocked message can be opened.
+    """
     from .send_errors import format_outbox_failure_toast
 
     detail = format_outbox_failure_toast(
@@ -602,7 +607,10 @@ def format_parked_close_body(
         count=count,
         subject=subject,
         to=to,
+        account=account,
     )
+    if not can_review:
+        return detail
     if count <= 1:
         return (
             f"{detail} Review it before quitting, or it may never be sent."
@@ -618,13 +626,14 @@ def format_parked_startup_toast(
     *,
     subject: str | None = None,
     to: Sequence[str] | None = None,
+    account: str | None = None,
 ) -> str:
     """Toast when Post starts with blocked Outbox messages from a previous session."""
     from .send_errors import format_outbox_failure_toast
 
     detail = (reason or "").strip() or "A message could not be sent."
     return format_outbox_failure_toast(
-        detail, count=count, subject=subject, to=to
+        detail, count=count, subject=subject, to=to, account=account
     )
 
 

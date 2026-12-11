@@ -728,6 +728,9 @@ class ParkOutboundMessageTests(unittest.TestCase):
             "may never be sent",
             format_parked_close_body(3, "This message is too large to send."),
         )
+        self.assertNotIn(
+            "Review", format_parked_close_body(1, "No", can_review=False)
+        )
         toast = format_parked_startup_toast(
             1,
             "This message is too large to send.",
@@ -735,6 +738,11 @@ class ParkOutboundMessageTests(unittest.TestCase):
         )
         self.assertIn("Coauthors draft", toast)
         self.assertIn("still in Outbox", toast)
+        for text in (
+            format_parked_startup_toast(1, "No", account="me@example.com"),
+            format_parked_close_body(1, "No", account="me@example.com"),
+        ):
+            self.assertIn("still in Outbox for me@example.com.", text)
         self.assertIn(
             "They are still in Outbox",
             format_parked_startup_toast(2, "This message is too large to send."),
