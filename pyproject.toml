@@ -57,8 +57,7 @@ dnf_requires = [
   "libadwaita",
   "glib2",
   "webkitgtk6.0",
-  "evolution-data-server >= 3.62",
-  "libecal2.0",
+  "evolution-data-server >= 3.62",  # also ships the ECal-2.0 typelib
   "evolution-ews",
   "librsvg2-tools",
   "desktop-file-utils",
