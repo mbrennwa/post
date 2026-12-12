@@ -45,6 +45,8 @@ ALLOWED_METHODS = frozenset(
         "save_draft",
         "delete_draft",
         "empty_folder",
+        "create_folder",
+        "rename_folder",
         "delete_folder",
         "move_messages",
         "move_messages_immediate",

@@ -74,6 +74,66 @@ class DraftDispatchTests(unittest.TestCase):
             "delete_folder", "acct-1", ["acct-1", "Old"]
         )
 
+    @mock.patch("post.mail.eds.camel_helpers_enabled", return_value=True)
+    def test_create_and_rename_folder_use_helper_when_enabled(
+        self, _helpers_on
+    ) -> None:
+        """#572: the window process's store does not know the folders."""
+        service = MailService(registry=mock.Mock())
+        with mock.patch.object(
+            service,
+            "_camel_helper_call",
+            side_effect=["Parent/New", "Parent/Renamed"],
+        ) as helper_call, mock.patch.object(
+            service, "_create_folder_unlocked"
+        ) as local_create, mock.patch.object(
+            service, "_rename_folder_unlocked"
+        ) as local_rename:
+            created = service.create_folder("acct-1", "Parent", "New")
+            renamed = service.rename_folder("acct-1", "Parent/New", "Renamed")
+        self.assertEqual(created, "Parent/New")
+        self.assertEqual(renamed, "Parent/Renamed")
+        self.assertEqual(
+            helper_call.call_args_list,
+            [
+                mock.call("create_folder", "acct-1", ["acct-1", "Parent", "New"]),
+                mock.call(
+                    "rename_folder", "acct-1", ["acct-1", "Parent/New", "Renamed"]
+                ),
+            ],
+        )
+        local_create.assert_not_called()
+        local_rename.assert_not_called()
+
+    def test_folder_mutations_are_allowed_in_helper(self) -> None:
+        for method in ("create_folder", "rename_folder", "delete_folder"):
+            self.assertIn(method, ALLOWED_METHODS)
+
+    def test_create_folder_unlocked_returns_full_name_under_parent(self) -> None:
+        """#572: Camel's folder info can hold only the last name part."""
+        service = MailService(registry=mock.Mock())
+        service.get_account = mock.Mock(return_value=mock.Mock(backend="imapx"))
+        store = mock.Mock()
+        service._get_store_unlocked = mock.Mock(return_value=store)
+        cases = [
+            # (parent, reported full_name, expected)
+            ("Parent", "Child", "Parent/Child"),
+            ("Parent", "Parent/Child", "Parent/Child"),
+            ("Parent", None, "Parent/Child"),
+            (None, "Child", "Child"),
+            (None, None, "Child"),
+        ]
+        for parent, reported, expected in cases:
+            with self.subTest(parent=parent, reported=reported):
+                # A struct with a field, no get_full_name method.
+                store.create_folder_sync.return_value = mock.Mock(
+                    spec=["full_name"], full_name=reported
+                )
+                self.assertEqual(
+                    service._create_folder_unlocked("acct-1", parent, "Child"),
+                    expected,
+                )
+
     def test_save_draft_unlocked_appends_locally(self) -> None:
         service = MailService(registry=mock.Mock())
         account = mock.Mock()
