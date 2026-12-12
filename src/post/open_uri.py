@@ -16,6 +16,8 @@ gi.require_version("Gtk", "4.0")
 
 from gi.repository import Gdk, Gio, GLib, Gtk
 
+from post.mail.mailto import without_attachments
+
 OnUriError = Callable[[str], None]
 
 # Links often come from mail, so nothing else reaches a desktop handler.
@@ -50,9 +52,14 @@ def open_uri_externally(
         if on_error is not None:
             on_error(message)
 
-    if (GLib.uri_peek_scheme(uri) or "") not in _ALLOWED_SCHEMES:
+    scheme = GLib.uri_peek_scheme(uri) or ""
+    if scheme not in _ALLOWED_SCHEMES:
         report_error("Could not open link")
         return
+    if scheme == "mailto":
+        # The desktop hands mailto: back to the default mail app (often Post),
+        # and a link in a message must not attach local files (#595).
+        uri = without_attachments(uri)
 
     if hasattr(Gtk, "UriLauncher"):
         launcher = Gtk.UriLauncher.new(uri)

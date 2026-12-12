@@ -29,7 +29,7 @@ from post.compose_editor import (
 from post.header_bar import add_end_window_controls, apply_header_corner_inset
 from post.icon_utils import apply_window_icon
 from post.mail import MailService
-from post.mail.mailto import MailtoCompose
+from post.mail.mailto import MailtoCompose, resolve_attachments
 from post.reader.html import sanitize_outbound_html
 from post.mail.compose import (
     ComposeAttachment,
@@ -940,6 +940,34 @@ class ComposeWindow(Adw.Window):
             self._mark_user_edited()
             self._refresh_attachments_ui()
         return added
+
+    def _add_mailto_attachments(self, values: tuple[str, ...]) -> bool:
+        """Attach the files named by the mailto: URI that opened this window (#595).
+
+        "Send by Email" in GNOME Files and ``xdg-email --attach`` pass files
+        this way. A web page can do the same, so every file attached this way
+        is named in a notice, and unsafe paths are refused.
+        """
+        resolved = resolve_attachments(values)
+        added = self._add_attachments_from_paths(list(resolved.paths))
+        for name, reason in resolved.rejected:
+            show_error_toast(self, f"Did not attach {name}: {reason}")
+        if added:
+            names = ", ".join(os.path.basename(p) for p in resolved.paths)
+            noun = "file" if added == 1 else "files"
+            # Stays until dismissed: the link may come from a web page.
+            show_toast(
+                self,
+                f"Attached {added} {noun} from the link that opened this "
+                f"message: {names}",
+                timeout=0,
+            )
+        log.info(
+            "mailto attachments: %d attached, %d refused",
+            added,
+            len(resolved.rejected),
+        )
+        return False
 
     def _forward_attachments_block_actions(self) -> bool:
         return (
@@ -1982,6 +2010,9 @@ class ComposeWindow(Adw.Window):
                     self._bcc_toggle_btn.set_label("Hide Bcc")
                 if mailto.subject:
                     self._subject_entry.set_text(mailto.subject)
+                if mailto.attach:
+                    # After the window is shown, so its notices are visible.
+                    GLib.idle_add(self._add_mailto_attachments, mailto.attach)
             body = compose_body_with_signature(
                 mode="new",
                 quoted_body="",

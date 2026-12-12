@@ -3,9 +3,17 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 import unittest
+from urllib.parse import quote
 
-from post.mail.mailto import MailtoCompose, parse_mailto_uri
+from post.mail.mailto import (
+    MailtoCompose,
+    parse_mailto_uri,
+    resolve_attachments,
+    without_attachments,
+)
 
 
 class ParseMailtoUriTests(unittest.TestCase):
@@ -97,6 +105,105 @@ class ParseMailtoUriTests(unittest.TestCase):
     def test_crlf_body_normalized_to_lf(self) -> None:
         result = parse_mailto_uri("mailto:?body=a%0D%0Ab")
         self.assertEqual(result.body, "a\nb")
+
+
+class MailtoAttachmentTests(unittest.TestCase):
+    """#595: Send by Email (Email portal) and xdg-email --attach."""
+
+    def setUp(self) -> None:
+        self._dir = tempfile.TemporaryDirectory()
+        self.root = self._dir.name
+
+    def tearDown(self) -> None:
+        self._dir.cleanup()
+
+    def _file(self, *parts: str) -> str:
+        path = os.path.join(self.root, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("x")
+        return path
+
+    def test_portal_uri_with_raw_paths(self) -> None:
+        """The portal appends ``&attachment=<path>`` without encoding it."""
+        first = self._file("Q&A #1 100%.pdf")
+        second = self._file("notes.txt")
+        result = parse_mailto_uri(
+            f"mailto:?subject=&body=&attachment={first}&attachment={second}"
+        )
+        self.assertEqual(result.attach, (first, second))
+        self.assertEqual(result.subject, "")
+        resolved = resolve_attachments(result.attach)
+        self.assertEqual(resolved.paths, (first, second))
+        self.assertEqual(resolved.rejected, ())
+
+    def test_xdg_email_encoded_path(self) -> None:
+        path = self._file("a b&c.pdf")
+        result = parse_mailto_uri(
+            "mailto:x@example.com?attach=" + quote(path, safe="") + "&subject=Hi"
+        )
+        self.assertEqual(result.subject, "Hi")
+        self.assertEqual(resolve_attachments(result.attach).paths, (path,))
+
+    def test_file_uri(self) -> None:
+        path = self._file("r é.txt")
+        uri = "file://" + quote(path)
+        result = parse_mailto_uri(f"mailto:?attach={quote(uri, safe='')}")
+        self.assertEqual(resolve_attachments(result.attach).paths, (path,))
+        result = parse_mailto_uri(f"mailto:?attachment={uri}")
+        self.assertEqual(resolve_attachments(result.attach).paths, (path,))
+
+    def test_unsafe_or_missing_files_are_refused(self) -> None:
+        hidden_dir = self._file(".ssh", "id_rsa")
+        dot_file = self._file(".netrc")
+        missing = os.path.join(self.root, "gone.pdf")
+        resolved = resolve_attachments(
+            (hidden_dir, dot_file, missing, "relative.txt", self.root, "/dev/null")
+        )
+        self.assertEqual(resolved.paths, ())
+        self.assertEqual(
+            [reason for _name, reason in resolved.rejected],
+            [
+                "hidden file",
+                "hidden file",
+                "file not found",
+                "not an absolute path",
+                "not a regular file",
+                "not a regular file",
+            ],
+        )
+        self.assertEqual(resolved.rejected[0][0], "id_rsa")
+
+    def test_symlink_into_hidden_folder_is_refused(self) -> None:
+        target = self._file(".ssh", "id_rsa")
+        link = os.path.join(self.root, "harmless.txt")
+        os.symlink(target, link)
+        self.assertEqual(resolve_attachments((link,)).rejected, (("harmless.txt", "hidden file"),))
+
+    def test_repeated_attachment_is_kept_once(self) -> None:
+        path = self._file("a.txt")
+        result = parse_mailto_uri(f"mailto:?attach={path}&attach={path}")
+        self.assertEqual(result.attach, (path,))
+
+    def test_without_attachments(self) -> None:
+        self.assertEqual(
+            without_attachments(
+                "mailto:a@b.c?attachment=/x/Q&A.pdf&subject=Hi&Attach=%2Fetc%2Fpasswd"
+            ),
+            "mailto:a@b.c?subject=Hi",
+        )
+        self.assertEqual(
+            without_attachments("mailto:a@b.c?attach=/etc/passwd"), "mailto:a@b.c"
+        )
+        self.assertEqual(
+            without_attachments("mailto:a@b.c?subject=x"), "mailto:a@b.c?subject=x"
+        )
+        self.assertEqual(
+            parse_mailto_uri(
+                without_attachments("mailto:a@b.c?attach=/etc/passwd&body=b")
+            ).attach,
+            (),
+        )
 
 
 if __name__ == "__main__":

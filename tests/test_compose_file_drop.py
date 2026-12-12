@@ -23,6 +23,7 @@ from gi.repository import Gdk, Gio, Gtk
 from post.compose_window import ComposeWindow, _paths_from_drop_value
 from post.mail.compose import load_attachment_from_path
 from post.mail.eds import MailAccount
+from post.mail.mailto import parse_mailto_uri
 
 
 def _account() -> MailAccount:
@@ -147,6 +148,47 @@ class ComposeFileDropTargetTests(unittest.TestCase):
         self.assertEqual(added, 0)
         self.assertEqual(window._attachments, [])
         toast.assert_called_once()
+        window.destroy()
+
+    def test_mailto_attachments_are_added_with_notice(self) -> None:
+        """#595: Send by Email from Files passes attachment= in the mailto: URI."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "report.pdf")
+            with open(path, "wb") as handle:
+                handle.write(b"%PDF-1.4")
+            secret = os.path.join(tmp, ".ssh", "id_rsa")
+            os.makedirs(os.path.dirname(secret))
+            with open(secret, "wb") as handle:
+                handle.write(b"key")
+            mailto = parse_mailto_uri(
+                f"mailto:?subject=&body=&attachment={path}&attachment={secret}"
+            )
+            with mock.patch("post.compose_window.GLib.idle_add") as idle_add:
+                window = ComposeWindow(
+                    parent=self.parent,
+                    mail=self.mail,
+                    account=_account(),
+                    set_status=lambda _msg: None,
+                    mode="new",
+                    mailto=mailto,
+                )
+            scheduled = [
+                call.args
+                for call in idle_add.call_args_list
+                if getattr(call.args[0], "__name__", "") == "_add_mailto_attachments"
+            ]
+            self.assertEqual(len(scheduled), 1)
+            with (
+                mock.patch("post.compose_window.show_toast") as toast,
+                mock.patch("post.compose_window.show_error_toast") as error_toast,
+            ):
+                self.assertFalse(scheduled[0][0](*scheduled[0][1:]))
+        self.assertEqual([a.filename for a in window._attachments], ["report.pdf"])
+        toast.assert_called_once()
+        self.assertIn("report.pdf", toast.call_args.args[1])
+        self.assertEqual(toast.call_args.kwargs.get("timeout"), 0)
+        error_toast.assert_called_once()
+        self.assertIn("id_rsa", error_toast.call_args.args[1])
         window.destroy()
 
     def test_drop_targets_installed(self) -> None:
