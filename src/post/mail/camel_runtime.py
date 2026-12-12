@@ -84,6 +84,44 @@ class CamelHelperBusy(CamelHelperError):
         self.busy_for = busy_for
 
 
+class CamelHelperRetired(CamelHelperError):
+    """Raised when a call reaches a runtime the pool has already dropped (#644).
+
+    ``CamelRuntimePool`` catches it and retries on the account's current
+    runtime, so callers outside this module never see it.
+    """
+
+    def __init__(self, account_uid: str) -> None:
+        super().__init__(
+            f"camel helper runtime for {account_uid} was retired",
+            error_type="CamelHelperRetired",
+        )
+
+
+class CamelHelperShutdown(CamelHelperError):
+    """Raised for calls made after ``CamelRuntimePool.shutdown_all`` (#644).
+
+    Post is quitting: the call must fail rather than start a new helper.
+    """
+
+    def __init__(self, account_uid: str) -> None:
+        super().__init__(
+            f"camel helpers are shut down; not starting one for {account_uid}",
+            error_type="CamelHelperShutdown",
+        )
+
+
+# A retired runtime is replaced before its lock is released, so one retry
+# normally suffices; the bound only stops a loop if kills keep racing (#644).
+_RETIRED_RETRIES = 3
+_HELPER_EXITED_MSG = {
+    "type": "result",
+    "ok": False,
+    "error": "camel helper process exited",
+    "error_type": "CamelHelperError",
+}
+
+
 def ipc_goa_ensure(msg: dict[str, Any] | None) -> str | None:
     """Return a helper EnsureCredentials outcome suitable for UI health.
 
@@ -135,6 +173,19 @@ class AccountCamelRuntime:
     )
     _busy_method: str | None = field(default=None, init=False, repr=False)
     _busy_started: float | None = field(default=None, init=False, repr=False)
+    # Set once the pool has dropped this runtime: it must never start another
+    # helper, or the account ends up with two processes on one cache (#644).
+    _retired: bool = field(default=False, init=False)
+
+    def retire(self) -> None:
+        """Stop this runtime from starting helpers or taking new calls (#644)."""
+        with self._lock:
+            self._retired = True
+
+    @property
+    def retired(self) -> bool:
+        with self._lock:
+            return self._retired
 
     def set_died_callback(self, callback: Callable[[str], None] | None) -> None:
         self._on_died = callback
@@ -170,6 +221,8 @@ class AccountCamelRuntime:
     def ensure_started(self) -> None:
         started = False
         with self._lock:
+            if self._retired:
+                raise CamelHelperRetired(self.account_uid)
             if self._proc is not None and self._proc.poll() is None and self._alive:
                 return
             self._start_unlocked()
@@ -223,7 +276,8 @@ class AccountCamelRuntime:
             bufsize=0,
         )
         self._alive = False
-        self._pending.clear()
+        # Requests sent to an earlier process can never be answered (#644).
+        self._fail_pending_unlocked()
         assert self._proc.stdout is not None
         ready = read_message(self._proc.stdout)
         if ready is None or ready.get("type") != "ready":
@@ -333,16 +387,21 @@ class AccountCamelRuntime:
             if self._proc is not proc:
                 return
             self._alive = False
-            for pending in self._pending.values():
-                pending["msg"] = {
-                    "type": "result",
-                    "ok": False,
-                    "error": "camel helper process exited",
-                    "error_type": "CamelHelperError",
-                }
-                pending["event"].set()
-            self._pending.clear()
+            self._fail_pending_unlocked()
         self._fire_died()
+
+    def _fail_pending_unlocked(self) -> None:
+        """Wake every waiting request with a helper-exited error.
+
+        Called with ``_lock`` held whenever the process goes away. A kill or
+        restart clears ``_proc`` first, so the old reader treats itself as
+        stale and skips this; without it the callers would sit until their
+        own timeout (#644).
+        """
+        for pending in self._pending.values():
+            pending["msg"] = dict(_HELPER_EXITED_MSG)
+            pending["event"].set()
+        self._pending.clear()
 
     def _fire_died(self) -> None:
         """Notify once per helper lifetime (natural exit or kill/timeout, #503)."""
@@ -402,6 +461,9 @@ class AccountCamelRuntime:
             method, wait_timeout=wait_timeout, on_wait=on_wait
         )
         try:
+            # The pool may have dropped this runtime while we waited (#644).
+            if self.retired:
+                raise CamelHelperRetired(self.account_uid)
             self._set_busy(method)
             try:
                 return self._call_unlocked(
@@ -767,6 +829,9 @@ class AccountCamelRuntime:
         proc = self._proc
         had_proc = proc is not None
         self._alive = False
+        # The reader of a killed process sees ``_proc`` replaced and skips
+        # failing requests, so fail them here (#644).
+        self._fail_pending_unlocked()
         if proc is None:
             return
         try:
@@ -809,6 +874,9 @@ class CamelRuntimePool:
     _on_helper_event: Callable[[str, dict], None] | None = field(
         default=None, init=False, repr=False
     )
+    # Set by shutdown_all: calls still in flight at quit must not start
+    # helpers again (#644).
+    _closed: bool = field(default=False, init=False)
 
     def set_account_died_callback(
         self, callback: Callable[[str], None] | None
@@ -835,8 +903,10 @@ class CamelRuntimePool:
 
     def get(self, account_uid: str) -> AccountCamelRuntime:
         with self._lock:
+            if self._closed:
+                raise CamelHelperShutdown(account_uid)
             runtime = self._runtimes.get(account_uid)
-            if runtime is None:
+            if runtime is None or runtime.retired:
                 runtime = AccountCamelRuntime(account_uid=account_uid)
                 runtime.set_died_callback(self._handle_died)
                 self._runtimes[account_uid] = runtime
@@ -876,15 +946,75 @@ class CamelRuntimePool:
         on_wait: Callable[[str | None, float], None] | None = None,
         goa_ensure_out: list[str] | None = None,
     ) -> Any:
-        return self.get(account_uid).call(
-            method,
-            args,
-            kwargs,
-            timeout=timeout,
-            wait_timeout=wait_timeout,
-            on_wait=on_wait,
-            goa_ensure_out=goa_ensure_out,
+        attempt = 0
+        while True:
+            try:
+                return self.get(account_uid).call(
+                    method,
+                    args,
+                    kwargs,
+                    timeout=timeout,
+                    wait_timeout=wait_timeout,
+                    on_wait=on_wait,
+                    goa_ensure_out=goa_ensure_out,
+                )
+            except CamelHelperRetired:
+                # Queued behind a reset or kill: run on the new runtime (#644).
+                attempt += 1
+                if attempt >= _RETIRED_RETRIES:
+                    raise
+                log.info(
+                    "camel helper call moved to new runtime account=%s method=%s",
+                    account_uid,
+                    method,
+                )
+
+    def invalidate_and_kill(
+        self,
+        account_uid: str,
+        method: str,
+        args: list[Any] | None = None,
+        *,
+        timeout: float | None = _DEFAULT_JOB_TIMEOUT,
+        notify_died: bool = True,
+    ) -> None:
+        """Run ``method`` in the helper, then drop and kill it, under one lock.
+
+        Taking the call lock once for both steps means no queued call can slip
+        in between and be killed in flight (#644). Waiting callers then find
+        this runtime retired and move to a fresh one. Helper errors from
+        ``method`` are logged and ignored: the kill happens either way.
+        """
+        with self._lock:
+            runtime = self._runtimes.get(account_uid)
+        if runtime is None:
+            return
+        # Otherwise the kill shows up only as an unexplained exit_code=-9.
+        log.info(
+            "resetting camel helper account=%s via=%s", account_uid, method
         )
+        runtime._acquire_serial_for(method)
+        try:
+            if runtime.retired:
+                return
+            try:
+                runtime.call(method, args, timeout=timeout)
+            except CamelHelperError:
+                log.debug(
+                    "helper %s failed for %s; killing helper",
+                    method,
+                    account_uid,
+                    exc_info=True,
+                )
+            # Drop from the pool before releasing the lock, so a waiter that
+            # retries gets a new runtime rather than this one again.
+            with self._lock:
+                if self._runtimes.get(account_uid) is runtime:
+                    self._runtimes.pop(account_uid)
+            runtime.retire()
+            runtime.kill(notify_died=notify_died)
+        finally:
+            runtime._serial.release()
 
     def request_cancel(self, account_uid: str, scope: str = "all") -> None:
         """Cancel in-flight helper Camel work for ``account_uid`` (#482)."""
@@ -916,9 +1046,16 @@ class CamelRuntimePool:
         limit: int,
         timeout: float = 30.0,
     ) -> Any:
-        return self.get(account_uid).peek_summary_page(
-            folder_name, offset=offset, limit=limit, timeout=timeout
-        )
+        attempt = 0
+        while True:
+            try:
+                return self.get(account_uid).peek_summary_page(
+                    folder_name, offset=offset, limit=limit, timeout=timeout
+                )
+            except CamelHelperRetired:
+                attempt += 1
+                if attempt >= _RETIRED_RETRIES:
+                    raise
 
     def peek_cached_message(
         self,
@@ -938,19 +1075,31 @@ class CamelRuntimePool:
         )
 
     def submit_worker(self, account_uid: str, func: Callable[[], None]) -> None:
-        self.get(account_uid).submit_worker(func)
+        try:
+            runtime = self.get(account_uid)
+        except CamelHelperShutdown:
+            # Still run it: its helper calls fail cleanly, and the caller may
+            # be waiting on a callback the worker delivers (#644).
+            runtime = AccountCamelRuntime(account_uid=account_uid)
+        runtime.submit_worker(func)
 
     def kill_account(self, account_uid: str, *, notify_died: bool = True) -> None:
         with self._lock:
             runtime = self._runtimes.pop(account_uid, None)
         if runtime is not None:
+            # Callers still holding this runtime must not respawn it (#644).
+            runtime.retire()
             runtime.kill(notify_died=notify_died)
 
     def shutdown_all(self) -> None:
         """Stop every helper at once, so one slow helper delays only itself (#561)."""
         with self._lock:
+            self._closed = True
             runtimes = list(self._runtimes.values())
             self._runtimes.clear()
+        # Calls failed by the shutdown, or still queued, must not respawn (#644).
+        for runtime in runtimes:
+            runtime.retire()
         threads = [
             threading.Thread(
                 target=runtime.shutdown, daemon=True, name="camel-helper-shutdown"

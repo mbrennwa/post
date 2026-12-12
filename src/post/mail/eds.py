@@ -3912,21 +3912,17 @@ class MailService:
         if camel_helpers_enabled():
             if self._running_helper(account_uid) is not None:
                 self._session_discard_uids.add(account_uid)
-                try:
-                    self._camel_helper_call(
-                        "invalidate_account_connection",
-                        account_uid,
-                        [account_uid],
-                        timeout=30.0,
-                    )
-                except CamelHelperError:
-                    log.debug(
-                        "helper invalidate failed for %s; killing helper",
-                        account_uid,
-                        exc_info=True,
-                    )
+                # Invalidate and kill under one helper lock: a call queued in
+                # between used to be killed in flight and sit until its 120 s
+                # timeout, e.g. the startup folder list (#644).
+                self._camel_pool.invalidate_and_kill(
+                    account_uid,
+                    "invalidate_account_connection",
+                    [account_uid],
+                    timeout=30.0,
+                    notify_died=False,
+                )
                 release_all_flush_leases()
-                self._camel_pool.kill_account(account_uid, notify_died=False)
                 self._session_discard_uids.discard(account_uid)
             # Clear UI-side caches even when Camel lives in the helper.
             with self._lock:

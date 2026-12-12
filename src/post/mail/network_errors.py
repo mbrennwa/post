@@ -296,7 +296,12 @@ def format_sign_in_required_log(exc: BaseException) -> str:
 
 
 def log_mail_error(logger: logging.Logger, message: str, exc: BaseException) -> None:
-    if is_network_unavailable_error(exc):
+    from .camel_runtime import CamelHelperShutdown
+
+    if isinstance(exc, CamelHelperShutdown):
+        # Work cut off because Post is quitting (#644).
+        logger.debug("%s: %s", message, exc)
+    elif is_network_unavailable_error(exc):
         logger.debug("%s: %s", message, exc)
     elif is_sign_in_required_error(exc):
         # Expected until the user re-auths (expired GOA/OAuth token, etc.).

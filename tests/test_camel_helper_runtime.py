@@ -20,6 +20,9 @@ from post.mail.camel_helper import attach_ipc_goa_ensure
 from post.mail.camel_runtime import (
     AccountCamelRuntime,
     CamelHelperBusy,
+    CamelHelperError,
+    CamelHelperRetired,
+    CamelHelperShutdown,
     CamelHelperTimeout,
     CamelRuntimePool,
     camel_helpers_enabled,
@@ -758,6 +761,184 @@ class FakeHelperRuntimeTests(unittest.TestCase):
             self.assertEqual(runtime._proc.pid if runtime._proc else None, pid)
         finally:
             runtime.kill()
+
+
+class HelperKillRaceTests(unittest.TestCase):
+    """A kill or reset must not leave calls waiting for their timeout (#644)."""
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        script = Path(self._tmpdir.name) / "fake_helper.py"
+        script.write_text(_FAKE_HELPER, encoding="utf-8")
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        env_patch = mock.patch.dict(
+            os.environ,
+            {"PYTHONPATH": src + os.pathsep + os.environ.get("PYTHONPATH", "")},
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+        # Patch the class so runtimes the pool creates later use the fake too.
+        def _cmd(runtime: AccountCamelRuntime) -> list[str]:
+            return [sys.executable, str(script), runtime.account_uid]
+
+        cmd_patch = mock.patch.object(AccountCamelRuntime, "_helper_command", _cmd)
+        cmd_patch.start()
+        self.addCleanup(cmd_patch.stop)
+        self.pool = CamelRuntimePool()
+        self.addCleanup(self.pool.shutdown_all)
+        self.addCleanup(self._tmpdir.cleanup)
+
+    @staticmethod
+    def _start(target, results: dict, key: str) -> threading.Thread:
+        def run() -> None:
+            try:
+                results[key] = target()
+            except Exception as exc:  # noqa: BLE001 - recorded for asserts
+                results[key] = exc
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread
+
+    @staticmethod
+    def _wait_busy(runtime: AccountCamelRuntime, method: str) -> None:
+        import time
+
+        deadline = time.monotonic() + 5.0
+        # Busy is set before the helper starts; wait until the request is sent.
+        while runtime._busy_snapshot()[0] != method or not runtime._pending:
+            if time.monotonic() > deadline:
+                raise AssertionError(f"{method} never started")
+            time.sleep(0.02)
+
+    def test_kill_fails_inflight_call_at_once(self) -> None:
+        import time
+
+        runtime = self.pool.get("acct-a")
+        results: dict = {}
+        worker = self._start(
+            lambda: runtime.call("sleep_for_test", [10.0], timeout=60.0),
+            results,
+            "sleep",
+        )
+        self._wait_busy(runtime, "sleep_for_test")
+        started = time.monotonic()
+        runtime.kill(notify_died=False)
+        worker.join(timeout=3.0)
+        self.assertFalse(worker.is_alive())
+        self.assertLess(time.monotonic() - started, 3.0)
+        error = results["sleep"]
+        self.assertIsInstance(error, CamelHelperError)
+        self.assertNotIsInstance(error, CamelHelperTimeout)
+        self.assertIn("camel helper process exited", str(error))
+
+    def test_restart_fails_requests_of_old_process(self) -> None:
+        runtime = AccountCamelRuntime(account_uid="acct-a")
+        pending = {"event": threading.Event(), "msg": None}
+        runtime._pending["old"] = pending
+        try:
+            runtime.ensure_started()
+            self.assertTrue(pending["event"].is_set())
+            self.assertEqual(pending["msg"]["error"], "camel helper process exited")
+            self.assertEqual(runtime._pending, {})
+        finally:
+            runtime.kill()
+
+    def test_invalidate_and_kill_moves_waiting_call_to_new_runtime(self) -> None:
+        import time
+
+        old = self.pool.get("acct-a")
+        old_pid = self.pool.call("acct-a", "ping", ["acct-a"], timeout=10.0)["pid"]
+        results: dict = {}
+        # A slow "invalidate" holds the lock while a folder list queues behind.
+        invalidator = self._start(
+            lambda: self.pool.invalidate_and_kill(
+                "acct-a", "sleep_for_test", [0.5], timeout=10.0, notify_died=False
+            ),
+            results,
+            "invalidate",
+        )
+        self._wait_busy(old, "sleep_for_test")
+        started = time.monotonic()
+        waiter = self._start(
+            lambda: self.pool.call("acct-a", "ping", ["acct-a"], timeout=10.0),
+            results,
+            "ping",
+        )
+        invalidator.join(timeout=5.0)
+        waiter.join(timeout=5.0)
+        self.assertFalse(waiter.is_alive())
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertIsNone(results["invalidate"])
+        ping = results["ping"]
+        self.assertIsInstance(ping, dict)
+        self.assertTrue(ping["ok"])
+        self.assertNotEqual(ping["pid"], old_pid)
+        self.assertTrue(old.retired)
+        self.assertIsNone(old._proc)
+        current = self.pool.runtime_if_any("acct-a")
+        self.assertIsNotNone(current)
+        self.assertIsNot(current, old)
+
+    def test_kill_account_does_not_respawn_retired_runtime(self) -> None:
+        old = self.pool.get("acct-a")
+        results: dict = {}
+        holder = self._start(
+            lambda: old.call("sleep_for_test", [10.0], timeout=60.0),
+            results,
+            "holder",
+        )
+        self._wait_busy(old, "sleep_for_test")
+        # One caller holds the old runtime directly, one goes through the pool.
+        stale = self._start(
+            lambda: old.call("ping", ["acct-a"], timeout=10.0), results, "stale"
+        )
+        pooled = self._start(
+            lambda: self.pool.call("acct-a", "ping", ["acct-a"], timeout=10.0),
+            results,
+            "pooled",
+        )
+        self.pool.kill_account("acct-a", notify_died=False)
+        for thread in (holder, stale, pooled):
+            thread.join(timeout=5.0)
+            self.assertFalse(thread.is_alive())
+        self.assertIsInstance(results["holder"], CamelHelperError)
+        self.assertIsInstance(results["stale"], CamelHelperRetired)
+        self.assertTrue(results["pooled"]["ok"])
+        self.assertIsNone(old._proc)
+        self.assertIsNot(self.pool.runtime_if_any("acct-a"), old)
+
+    def test_shutdown_does_not_respawn_helpers(self) -> None:
+        old = self.pool.get("acct-a")
+        results: dict = {}
+        holder = self._start(
+            lambda: self.pool.call("acct-a", "sleep_for_test", [10.0], timeout=60.0),
+            results,
+            "holder",
+        )
+        self._wait_busy(old, "sleep_for_test")
+        waiter = self._start(
+            lambda: self.pool.call("acct-a", "ping", ["acct-a"], timeout=10.0),
+            results,
+            "waiter",
+        )
+        self.pool.shutdown_all()
+        holder.join(timeout=10.0)
+        waiter.join(timeout=10.0)
+        self.assertFalse(holder.is_alive())
+        self.assertFalse(waiter.is_alive())
+        self.assertIsInstance(results["holder"], CamelHelperError)
+        self.assertIsInstance(results["waiter"], CamelHelperError)
+        self.assertIsNone(old._proc)
+        self.assertIsNone(self.pool.runtime_if_any("acct-a"))
+        # A retry after the shutdown (as eds does) must fail, not spawn.
+        with self.assertRaises(CamelHelperShutdown):
+            self.pool.call("acct-a", "ping", ["acct-a"], timeout=10.0)
+        self.assertIsNone(self.pool.runtime_if_any("acct-a"))
+        ran = threading.Event()
+        self.pool.submit_worker("acct-a", ran.set)
+        self.assertTrue(ran.wait(timeout=2.0))
 
 
 class PreemptInteractiveReadTests(unittest.TestCase):
