@@ -159,6 +159,15 @@ class FolderLoadErrorFormatTests(unittest.TestCase):
         self.assertNotIn("AADSTS", args[2])
         logger.exception.assert_not_called()
 
+    def test_log_mail_error_shutdown_is_debug(self) -> None:
+        from post.mail.camel_runtime import CamelHelperShutdown
+
+        logger = mock.Mock()
+        log_mail_error(logger, "Failed to refresh", CamelHelperShutdown("acct"))
+        logger.debug.assert_called_once()
+        logger.warning.assert_not_called()
+        logger.exception.assert_not_called()
+
 
 class MessageReadErrorFormatTests(unittest.TestCase):
     def test_token_expired_is_user_facing(self) -> None:
