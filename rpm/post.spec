@@ -21,7 +21,6 @@ Requires:       libadwaita
 Requires:       glib2
 Requires:       webkitgtk6.0
 Requires:       evolution-data-server >= 3.62
-Requires:       libecal2.0
 Requires:       evolution-ews
 Requires:       librsvg2-tools
 Requires:       desktop-file-utils
