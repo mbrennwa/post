@@ -182,6 +182,16 @@ class LinkSchemeTests(unittest.TestCase):
                 open_uri_externally(mock.Mock(), uri)
             launcher.new.assert_called_once_with(uri)
 
+    def test_mailto_link_cannot_attach_files(self) -> None:
+        """#595: the desktop hands mailto: back to Post, which would attach."""
+        with mock.patch.object(Gtk, "UriLauncher") as launcher:
+            open_uri_externally(
+                mock.Mock(),
+                "mailto:a@b.c?subject=Hi&attach=/home/u/.ssh/id_rsa"
+                "&ATTACHMENT=file:///etc/passwd&body=x",
+            )
+        launcher.new.assert_called_once_with("mailto:a@b.c?subject=Hi&body=x")
+
     def test_invite_link_must_be_a_web_link(self) -> None:
         for prop in ("URL", "X-MICROSOFT-SKYPETEAMSMEETINGURL"):
             invite = parse_ics_invite(
