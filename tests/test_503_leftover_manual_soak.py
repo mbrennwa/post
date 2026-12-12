@@ -193,7 +193,7 @@ class HardFlushFailManualChecks(unittest.TestCase):
 
 
 class HelperMutationManualChecks(unittest.TestCase):
-    """Phase 3 — draft/empty/delete go through helper IPC."""
+    """Phase 3 — draft/empty/delete (and create/rename, #572) go through helper IPC."""
 
     @mock.patch("post.mail.eds.camel_helpers_enabled", return_value=True)
     def test_mutations_route_to_helper(self, _helpers_on) -> None:

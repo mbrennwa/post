@@ -66,6 +66,7 @@ from .evolution_cache_path import (
     first_nonempty_path,
 )
 from .helpers import (
+    _folder_field,
     message_info_to_dict,
     message_is_read_unflagged,
     message_is_unread,
@@ -487,6 +488,24 @@ class MessageNotAvailableError(LookupError):
                 "Try opening it again in a moment."
             )
         return "This message is no longer available."
+
+
+def _created_folder_full_name(
+    info: Any, parent_folder_name: str | None, display_name: str
+) -> str:
+    """Full name of a folder that ``create_folder_sync`` has just created.
+
+    CamelFolderInfo is a struct, so ``full_name`` is a field, not a method. On
+    IMAP it can hold only the last part of the name (``Child`` instead of
+    ``Parent/Child``), so it is used only if it lies under the parent (#572).
+    """
+    expected = f"{parent_folder_name}/{display_name}" if parent_folder_name else display_name
+    reported = _folder_field(info, "get_full_name", "full_name")
+    if not reported:
+        return expected
+    if parent_folder_name and not reported.startswith(f"{parent_folder_name}/"):
+        return expected
+    return reported
 
 
 def _merge_heavy_folder_status_into_tree(
@@ -7274,6 +7293,16 @@ class MailService:
         parent_folder_name: str | None,
         display_name: str,
     ) -> str:
+        # The window process has no listed folders, so its Camel store does not
+        # know the parent and creates the folder at the top level (#572).
+        if camel_helpers_enabled():
+            result = self._camel_helper_call(
+                "create_folder",
+                account_uid,
+                [account_uid, parent_folder_name, display_name],
+            )
+            self._forget_folder_tree_here(account_uid)
+            return str(result)
         with self._lock:
             return self._create_folder_unlocked(
                 account_uid, parent_folder_name, display_name
@@ -7282,16 +7311,33 @@ class MailService:
     def rename_folder(
         self, account_uid: str, folder_name: str, new_display_name: str
     ) -> str:
+        # Same as create_folder: only the helper's store knows the folder (#572).
+        if camel_helpers_enabled():
+            result = self._camel_helper_call(
+                "rename_folder",
+                account_uid,
+                [account_uid, folder_name, new_display_name],
+            )
+            self._forget_folder_tree_here(account_uid, folder_name)
+            return str(result)
         with self._lock:
             return self._rename_folder_unlocked(
                 account_uid, folder_name, new_display_name
             )
+
+    def _forget_folder_tree_here(
+        self, account_uid: str, *old_folder_names: str
+    ) -> None:
+        """Drop this process's folder caches after the helper changed the tree."""
+        with self._lock:
+            self._invalidate_account_folder_tree(account_uid, *old_folder_names)
 
     def delete_folder(self, account_uid: str, folder_name: str) -> None:
         if camel_helpers_enabled():
             self._camel_helper_call(
                 "delete_folder", account_uid, [account_uid, folder_name]
             )
+            self._forget_folder_tree_here(account_uid, folder_name)
             return
         with self._lock:
             self._delete_folder_unlocked(account_uid, folder_name)
@@ -7452,15 +7498,8 @@ class MailService:
         info = store.create_folder_sync(parent_folder_name, cleaned, None)
         if info is None:
             raise RuntimeError("Could not create folder")
-        full_name = info.get_full_name() if hasattr(info, "get_full_name") else cleaned
-        if not full_name:
-            full_name = (
-                f"{parent_folder_name}/{cleaned}"
-                if parent_folder_name
-                else cleaned
-            )
         self._invalidate_account_folder_tree(account_uid)
-        return str(full_name)
+        return _created_folder_full_name(info, parent_folder_name, cleaned)
 
     def _rename_folder_unlocked(
         self, account_uid: str, folder_name: str, new_display_name: str
