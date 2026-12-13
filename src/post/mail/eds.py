@@ -7296,6 +7296,7 @@ class MailService:
         # The window process has no listed folders, so its Camel store does not
         # know the parent and creates the folder at the top level (#572).
         if camel_helpers_enabled():
+            self._preempt_for_folder_operation(account_uid)
             result = self._camel_helper_call(
                 "create_folder",
                 account_uid,
@@ -7313,6 +7314,7 @@ class MailService:
     ) -> str:
         # Same as create_folder: only the helper's store knows the folder (#572).
         if camel_helpers_enabled():
+            self._preempt_for_folder_operation(account_uid)
             result = self._camel_helper_call(
                 "rename_folder",
                 account_uid,
@@ -7325,6 +7327,16 @@ class MailService:
                 account_uid, folder_name, new_display_name
             )
 
+    def _preempt_for_folder_operation(self, account_uid: str) -> None:
+        """Stop background body downloads so a folder operation need not wait.
+
+        The helper runs one call at a time (#572). Only the background scope
+        is cancelled: cancelling a running folder refresh while it selects the
+        mailbox left the IMAP connection stuck, and the rename that followed
+        hung until the 120 s helper timeout (Gmail, tested live).
+        """
+        self.preempt_background_op(account_uid)
+
     def _forget_folder_tree_here(
         self, account_uid: str, *old_folder_names: str
     ) -> None:
@@ -7334,6 +7346,7 @@ class MailService:
 
     def delete_folder(self, account_uid: str, folder_name: str) -> None:
         if camel_helpers_enabled():
+            self._preempt_for_folder_operation(account_uid)
             self._camel_helper_call(
                 "delete_folder", account_uid, [account_uid, folder_name]
             )
