@@ -1087,6 +1087,7 @@ class MailSidebar:
         self._run_folder_operation(
             lambda: self._mail.create_folder(account_uid, parent_folder_name, name),
             success_status=f"Created folder {name}",
+            progress_status=f"Creating folder {name}…",
             on_success=lambda _result: self._after_folder_tree_changed(account_uid),
             error_heading="Could not create folder",
         )
@@ -1114,6 +1115,7 @@ class MailSidebar:
         self._run_folder_operation(
             lambda: self._mail.rename_folder(account_uid, folder_name, name),
             success_status=f"Renamed folder to {name}",
+            progress_status=f"Renaming folder to {name}…",
             on_success=lambda new_name: self._after_folder_renamed(
                 account_uid, folder_name, new_name
             ),
@@ -1142,6 +1144,7 @@ class MailSidebar:
         self._run_folder_operation(
             lambda: self._mail.delete_folder(account_uid, folder_name) or folder_name,
             success_status=f"Deleted folder {display_name}",
+            progress_status=f"Deleting folder {display_name}…",
             on_success=lambda _result: self._after_folder_deleted(account_uid, folder_name),
             error_heading="Could not delete folder",
         )
@@ -1355,7 +1358,12 @@ class MailSidebar:
         error_heading: str,
         folder_transfer: bool = False,
         on_error: Callable[[Exception], None] | None = None,
+        progress_status: str | None = None,
     ) -> None:
+        if progress_status:
+            # The call can wait behind other work on the account (#572).
+            self._set_status(progress_status)
+
         def worker() -> None:
             error: Exception | None = None
             result: object | None = None

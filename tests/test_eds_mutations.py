@@ -105,6 +105,46 @@ class DraftDispatchTests(unittest.TestCase):
         local_create.assert_not_called()
         local_rename.assert_not_called()
 
+    @mock.patch("post.mail.eds.camel_helpers_enabled", return_value=True)
+    def test_folder_operations_preempt_helper_work_first(self, _helpers_on) -> None:
+        """#572: background downloads are stopped first; a refresh is not."""
+        service = MailService(registry=mock.Mock())
+        events: list[str] = []
+        with mock.patch.object(
+            service,
+            "preempt_account_helper_op",
+            side_effect=lambda uid, scope: events.append(f"preempt {uid} {scope}"),
+        ), mock.patch.object(
+            service,
+            "_camel_helper_call",
+            side_effect=lambda method, *_a, **_k: events.append(method) or "X",
+        ):
+            service.create_folder("acct-1", None, "New")
+            service.rename_folder("acct-1", "Old", "New")
+            service.delete_folder("acct-1", "New")
+        self.assertEqual(
+            events,
+            [
+                "preempt acct-1 background",
+                "create_folder",
+                "preempt acct-1 background",
+                "rename_folder",
+                "preempt acct-1 background",
+                "delete_folder",
+            ],
+        )
+
+    @mock.patch("post.mail.eds.camel_helpers_enabled", return_value=True)
+    def test_failed_preempt_does_not_stop_the_operation(self, _helpers_on) -> None:
+        service = MailService(registry=mock.Mock())
+        with mock.patch.object(
+            service, "preempt_account_helper_op", side_effect=RuntimeError("gone")
+        ), mock.patch.object(
+            service, "_camel_helper_call", return_value="Renamed"
+        ) as helper_call:
+            self.assertEqual(service.rename_folder("acct-1", "Old", "Renamed"), "Renamed")
+        helper_call.assert_called_once()
+
     def test_folder_mutations_are_allowed_in_helper(self) -> None:
         for method in ("create_folder", "rename_folder", "delete_folder"):
             self.assertIn(method, ALLOWED_METHODS)
