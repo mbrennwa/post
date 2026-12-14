@@ -6,15 +6,18 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from post.mail.accounts import LocalMailConfig
 from post.mail.compose import build_plain_mime_message, envelope_recipient_addresses
 from post.mail.local_delivery import (
     all_recipients_local,
+    can_deliver_locally,
     deliver_local_message,
     deliver_to_maildir,
     deliver_to_spool,
     is_local_recipient,
+    is_mailbox_owner,
 )
 
 
@@ -52,6 +55,67 @@ class LocalRecipientTests(unittest.TestCase):
                 local_address="mbrennwa@localhost",
             )
         )
+
+
+class MailboxOwnerTests(unittest.TestCase):
+    """#600: only the owner's mail goes straight into the System Mail mailbox."""
+
+    def setUp(self) -> None:
+        patcher = mock.patch(
+            "post.mail.local_delivery.getpass.getuser", return_value="alice"
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        host = mock.patch(
+            "post.mail.local_delivery.socket.gethostname", return_value="box.lan"
+        )
+        host.start()
+        self.addCleanup(host.stop)
+
+    def test_owner_addresses(self) -> None:
+        for address in ("me@example.com", "alice@localhost", "Alice@BOX", "alice", "alice@box.lan"):
+            self.assertTrue(
+                is_mailbox_owner(address, local_address="me@example.com"), address
+            )
+
+    def test_other_users_are_local_but_not_the_owner(self) -> None:
+        for address in ("bob@localhost", "bob", "bob@box.lan"):
+            self.assertFalse(
+                is_mailbox_owner(address, local_address="me@example.com"), address
+            )
+            self.assertTrue(
+                is_local_recipient(address, local_address="me@example.com"), address
+            )
+
+    def test_from_domain_does_not_make_an_address_local(self) -> None:
+        self.assertFalse(
+            is_local_recipient("colleague@example.com", local_address="me@example.com")
+        )
+        self.assertFalse(
+            all_recipients_local(
+                to=["colleague@example.com"],
+                cc=None,
+                bcc=None,
+                local_address="me@example.com",
+            )
+        )
+
+    def test_only_owner_mail_is_written_to_the_mailbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = LocalMailConfig(
+                enabled=True,
+                mail_type="maildir",
+                path=tmp,
+                from_name="Alice",
+                from_address="alice@localhost",
+            )
+            self.assertTrue(
+                can_deliver_locally(config, to=["alice@localhost"], cc=None, bcc=["alice"])
+            )
+            for to in (["bob@localhost"], ["alice@localhost", "bob"], ["bob@example.com"]):
+                self.assertFalse(
+                    can_deliver_locally(config, to=to, cc=None, bcc=None), to
+                )
 
 
 class LocalDeliveryTests(unittest.TestCase):

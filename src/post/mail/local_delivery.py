@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import fcntl
+import getpass
 import os
 import socket
 import time
@@ -87,26 +88,66 @@ def deliver_local_message(
     deliver_to_maildir(config.path, raw_message)
 
 
-def _local_domains(local_address: str) -> set[str]:
+def _local_host_domains() -> set[str]:
+    """Domains that mean "this computer"."""
     domains = {"localhost", "localhost.localdomain"}
     hostname = socket.gethostname().strip().lower()
     if hostname:
         domains.add(hostname)
         domains.add(hostname.split(".")[0])
-    _, _, domain = normalize_email(local_address).partition("@")
-    if domain:
-        domains.add(domain.lower())
     return domains
 
 
+def _current_user() -> str:
+    try:
+        return getpass.getuser().strip().lower()
+    except Exception:
+        return ""
+
+
+def is_mailbox_owner(address: str, *, local_address: str) -> bool:
+    """True when *address* is the owner of the System Mail mailbox.
+
+    That is the configured From address, or this computer's user at a local
+    host name (or bare). Only mail for the owner may be written straight into
+    the owner's spool or Maildir (#600).
+    """
+    normalized = normalize_email(address).lower()
+    if not normalized:
+        return False
+    owner = normalize_email(local_address).lower()
+    if owner and normalized == owner:
+        return True
+    user = _current_user()
+    if not user:
+        return False
+    if "@" not in normalized:
+        return normalized == user
+    local_part, domain = normalized.rsplit("@", 1)
+    return local_part == user and domain in _local_host_domains()
+
+
 def is_local_recipient(address: str, *, local_address: str) -> bool:
+    """True for the mailbox owner or another user on this computer.
+
+    A bare name or a local host domain (``user@localhost``) is local. Sharing
+    the domain of the From address does not make an address local (#600).
+    """
+    if is_mailbox_owner(address, local_address=local_address):
+        return True
     normalized = normalize_email(address)
     if not normalized:
         return False
     if "@" not in normalized:
         return True
     _user, domain = normalized.rsplit("@", 1)
-    return domain.lower() in _local_domains(local_address)
+    return domain.lower() in _local_host_domains()
+
+
+def _recipients(
+    to: list[str], cc: list[str] | None, bcc: list[str] | None
+) -> list[str]:
+    return [*to, *(cc or []), *(bcc or [])]
 
 
 def all_recipients_local(
@@ -116,11 +157,27 @@ def all_recipients_local(
     bcc: list[str] | None,
     local_address: str,
 ) -> bool:
-    recipients = [*to, *(cc or []), *(bcc or [])]
+    recipients = _recipients(to, cc, bcc)
     if not recipients:
         return False
     return all(
         is_local_recipient(address, local_address=local_address)
+        for address in recipients
+    )
+
+
+def all_recipients_owner(
+    *,
+    to: list[str],
+    cc: list[str] | None,
+    bcc: list[str] | None,
+    local_address: str,
+) -> bool:
+    recipients = _recipients(to, cc, bcc)
+    if not recipients:
+        return False
+    return all(
+        is_mailbox_owner(address, local_address=local_address)
         for address in recipients
     )
 
@@ -143,7 +200,9 @@ def can_deliver_locally(
             return False
     if config.mail_type == "maildir" and not os.path.isdir(path):
         return False
-    return all_recipients_local(
+    # Only the owner's own mail goes straight into this mailbox. Mail for
+    # other users on this computer goes to the local mail server (#600).
+    return all_recipients_owner(
         to=to,
         cc=cc,
         bcc=bcc,
