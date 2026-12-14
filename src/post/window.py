@@ -5487,12 +5487,19 @@ class MainWindow(Adw.ApplicationWindow):
         # them with partial Camel / folder-index counts (#208 confusion).
         server = self._mail.get_folder_status_totals(account_uid, folder_name)
         server_total = server[1] if server is not None else -1
-        from post.mail.folder_status_cache import status_total_is_trusted
+        from post.mail.folder_status_cache import (
+            is_graph_total,
+            status_total_is_trusted,
+        )
 
+        # A Graph total is the server's own count at any size (#588).
+        server_is_graph = is_graph_total(account_uid, folder_name, server_total)
         keep_indexing = not progress.done
         if not progress.done:
             if (
-                status_total_is_trusted(folder_name, server_total)
+                status_total_is_trusted(
+                    folder_name, server_total, graph=server_is_graph
+                )
                 and server_total > indexed
             ):
                 self._set_status(
@@ -5519,8 +5526,12 @@ class MainWindow(Adw.ApplicationWindow):
                 not abandoned_incomplete
                 # The indexer holds everything the server reports (#587).
                 and not cursor.get("server_total_reached")
-                and status_total_is_trusted(folder_name, server_total)
-                and not index_caught_up(indexed, server_total, folder_name)
+                and status_total_is_trusted(
+                    folder_name, server_total, graph=server_is_graph
+                )
+                and not index_caught_up(
+                    indexed, server_total, folder_name, graph=server_is_graph
+                )
             ):
                 keep_indexing = True
                 self._message_sync_in_progress = True
