@@ -2555,6 +2555,7 @@ class MailService:
                     unread,
                     total,
                     trusted=True,
+                    source=folder_status_cache.GRAPH_SOURCE,
                 )
                 stats[full_name] = folder_status_cache.resolve_sidebar(
                     account_uid, full_name, unread, total
@@ -2581,6 +2582,13 @@ class MailService:
                         unread,
                         total,
                         trusted=True,
+                        # Graph matches nested folders by their last name
+                        # part, so only a top-level total is this folder's.
+                        source=(
+                            folder_status_cache.GRAPH_SOURCE
+                            if "/" not in folder_name
+                            else None
+                        ),
                     )
                     return folder_status_cache.resolve_sidebar(
                         account_uid, folder_name, unread, total
@@ -7785,6 +7793,8 @@ class MailService:
             self._heavy_index_session(account_uid, folder_name)[
                 "graph_total"
             ] = total
+        # Graph matches a nested folder by its last name part, so only a
+        # top-level total is the server's count for this folder (#588).
         folder_status_cache.observe(
             account_uid,
             folder_name,
@@ -7792,6 +7802,7 @@ class MailService:
             total,
             trusted=True,
             local_indexed=local_indexed,
+            source=folder_status_cache.GRAPH_SOURCE if "/" not in folder_name else None,
         )
         loaded = folder_status_cache.load(account_uid, folder_name)
         if loaded is not None:
@@ -12618,7 +12629,12 @@ class MailService:
                     )
                 if (
                     folder_status_cache.index_caught_up(
-                        len(camel_prefer), status_for_prune, folder_name
+                        len(camel_prefer),
+                        status_for_prune,
+                        folder_name,
+                        graph=folder_status_cache.is_graph_total(
+                            account_uid, folder_name, status_for_prune
+                        ),
                     )
                     and not _heavy_folder_camel_behind_server(
                         len(camel_prefer), known_total
@@ -12679,23 +12695,25 @@ class MailService:
                 if cached_status is not None:
                     status_total = max(status_total, cached_status[1])
                     total = max(total, cached_status[1])
+            status_is_graph = folder_status_cache.is_graph_total(
+                account_uid, folder_name, status_total
+            )
             status_trusted = folder_status_cache.status_total_is_trusted(
-                folder_name, status_total
+                folder_name, status_total, graph=status_is_graph
             )
             # Unknown STATUS (-1 after ghost clear) must not count as "behind" —
             # that spun refresh_info forever with camel stuck at a handful of
             # UIDs (#441 Archive).
             behind_status = status_trusted and (
                 not folder_status_cache.index_caught_up(
-                    len(messages), status_total, folder_name
+                    len(messages), status_total, folder_name, graph=status_is_graph
                 )
             )
-            # Under 10,000 messages a complete folder looks like a summary echo
-            # to index_caught_up (#588). Holding as many messages as Graph and
-            # the saved STATUS report is complete (#587).
+            # Holding as many messages as Graph and the saved STATUS report is
+            # complete (#587).
             graph_total = session.get("graph_total")
             if (
-                behind_status
+                (behind_status or status_is_graph)
                 and graph_total is None
                 and allow_refresh
                 and not local_only
@@ -12704,13 +12722,24 @@ class MailService:
                 and not session.get("graph_total_asked")
             ):
                 # Leaving the folder drops the session, so a reopened folder has
-                # no Graph total yet. Ask once before starting a refresh that
-                # may only re-walk what is already held (#587).
+                # no Graph total yet. Ask once: before starting a refresh that
+                # may only re-walk what is already held (#587), and to see new
+                # server mail when the saved Graph total says complete (#588).
                 session["graph_total_asked"] = True
                 self._seed_heavy_folder_status_from_graph_unlocked(
                     account_uid, folder_name, local_indexed=len(messages)
                 )
                 graph_total = session.get("graph_total")
+                if graph_total is not None:
+                    # The fresh count replaces the saved one; it may be lower.
+                    status_total = graph_total
+                    status_is_graph = status_trusted = True
+                    behind_status = not folder_status_cache.index_caught_up(
+                        len(messages), status_total, folder_name, graph=True
+                    )
+                elif status_is_graph:
+                    # The saved count could not be confirmed: refresh (#587).
+                    behind_status = True
             server_total_reached = graph_total is not None and len(
                 folder_get_uids(folder)
             ) >= max(graph_total, status_total if status_trusted else 0)
@@ -12975,7 +13004,12 @@ class MailService:
                 status_for_prune = max(status_for_prune, cached_for_prune[1])
             if (
                 folder_status_cache.index_caught_up(
-                    len(camel_prefer), status_for_prune, folder_name
+                    len(camel_prefer),
+                    status_for_prune,
+                    folder_name,
+                    graph=folder_status_cache.is_graph_total(
+                        account_uid, folder_name, status_for_prune
+                    ),
                 )
                 and not _heavy_folder_camel_behind_server(
                     len(camel_prefer), known_total
