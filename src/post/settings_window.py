@@ -122,6 +122,7 @@ class SettingsDialog(Adw.PreferencesWindow):
         self._message_appearance_changed_callback = on_message_appearance_changed
         self._offline_body_sync_changed_callback = on_offline_body_sync_changed
         self._saving = False
+        self._save_again = False
         self._loading_settings = True
         self._local_mail_save_id: int | None = None
 
@@ -656,7 +657,12 @@ class SettingsDialog(Adw.PreferencesWindow):
             dialog.select_folder(self._parent, None, on_folder_selected)
 
     def _save_local_mail_config(self) -> None:
-        if self._loading_settings or self._saving:
+        if self._loading_settings:
+            return
+        if self._saving:
+            # Save again once the running save ends, with the values then in
+            # the form, so the last edit is not lost (#610).
+            self._save_again = True
             return
 
         config = self._current_config()
@@ -683,6 +689,10 @@ class SettingsDialog(Adw.PreferencesWindow):
 
     def _on_local_mail_save_finished(self, error: Exception | None) -> bool:
         self._saving = False
+        if self._save_again:
+            self._save_again = False
+            self._save_local_mail_config()
+            return False
         if error is not None:
             self._show_error(str(error))
             return False
