@@ -1082,6 +1082,12 @@ class MailService:
     _account_connect_health: dict[str, AccountConnectHealth] = field(
         default_factory=dict, init=False, repr=False
     )
+    # Guards only _account_connect_health. Camel reports sign-in outcomes from
+    # its own thread while a folder call may hold _lock across the server call
+    # that triggered the sign-in, so this path must not need _lock (#650).
+    _connect_health_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
     # Worst EnsureCredentials outcome during one helper IPC call (#478).
     # The helper process owns the probe; the UI adopts this value so the
     # sidebar badge is not stuck on the helper's private health.
@@ -3008,7 +3014,7 @@ class MailService:
         self._operation_flush_done = callback
 
     def get_account_connect_health(self, account_uid: str) -> AccountConnectHealth:
-        with self._lock:
+        with self._connect_health_lock:
             return self._account_connect_health.get(account_uid, "ok")
 
     def get_account_transfer_state(self, account_uid: str) -> AccountTransferState:
@@ -3048,7 +3054,7 @@ class MailService:
     ) -> None:
         notify = False
         became_needs_sign_in = False
-        with self._lock:
+        with self._connect_health_lock:
             current = self._account_connect_health.get(account_uid, "ok")
             if health == "needs_sign_in" and current != "needs_sign_in":
                 became_needs_sign_in = True
@@ -3268,12 +3274,16 @@ class MailService:
     def _account_uid_for_service(self, service_uid: str) -> str | None:
         if not service_uid:
             return None
-        with self._lock:
-            if service_uid in self._accounts_by_uid:
-                return service_uid
-            for account in self._accounts_by_uid.values():
-                if account.transport_uid == service_uid:
-                    return account.uid
+        # No _lock: Camel calls this from its sign-in path while a folder
+        # create/rename/delete holds _lock across that server call, which
+        # deadlocked until the 120 s helper timeout (#650). list_accounts
+        # replaces the dict whole, so a copy is a consistent snapshot.
+        accounts_by_uid = dict(self._accounts_by_uid)
+        if service_uid in accounts_by_uid:
+            return service_uid
+        for account in accounts_by_uid.values():
+            if account.transport_uid == service_uid:
+                return account.uid
 
         source = self.registry.ref_source(service_uid)
         if source is not None:
@@ -7331,9 +7341,10 @@ class MailService:
         """Stop background body downloads so a folder operation need not wait.
 
         The helper runs one call at a time (#572). Only the background scope
-        is cancelled: cancelling a running folder refresh while it selects the
-        mailbox left the IMAP connection stuck, and the rename that followed
-        hung until the 120 s helper timeout (Gmail, tested live).
+        is cancelled. A running folder refresh is left to finish: cancelling
+        it drops the IMAP connection, and the reconnect and sign-in usually
+        take longer than letting the refresh end. (The 120 s hang first seen
+        here was a sign-in callback deadlock, fixed in #650.)
         """
         self.preempt_background_op(account_uid)
 
