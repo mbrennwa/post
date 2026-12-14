@@ -55,7 +55,8 @@ OnCompose = Callable[[str, dict[str, Any], MailAccount, str, str], None]
 OnAddressEmail = Callable[[str], None]
 CanSearchMessages = Callable[[], bool]
 OnRequestMove = Callable[[str, str, str, str], None]
-OnFlagsUpdated = Callable[[str, dict[str, Any]], None]
+# (account_uid, folder_name, message_uid, flags)
+OnFlagsUpdated = Callable[[str, str, str, dict[str, Any]], None]
 OnMessageLoaded = Callable[[str, str, str, dict[str, Any]], None]
 GetMoveState = Callable[[], dict[str, Any]]
 GetMessageFlags = Callable[[str], dict[str, Any]]
@@ -200,8 +201,21 @@ class ReaderWindow(Adw.ApplicationWindow):
     def current_message(self) -> dict[str, Any] | None:
         return self._current_message
 
-    def notify_flags_updated(self, uid: str, flags: dict[str, Any]) -> None:
-        if uid != self._message_uid:
+    def shows_message(self, account_uid: str, folder_name: str, uid: str) -> bool:
+        """True when this window shows that message.
+
+        UIDs repeat across folders and accounts, so all three must match (#607).
+        """
+        return (
+            uid == self._message_uid
+            and folder_name == self._folder_name
+            and account_uid == self._account.uid
+        )
+
+    def notify_flags_updated(
+        self, account_uid: str, folder_name: str, uid: str, flags: dict[str, Any]
+    ) -> None:
+        if not self.shows_message(account_uid, folder_name, uid):
             return
         if self._current_message is not None:
             current_flags = dict(self._current_message.get("flags") or {})
@@ -210,8 +224,8 @@ class ReaderWindow(Adw.ApplicationWindow):
         self._reader_pane.update_message_flags(flags)
         self._refresh_flag_toggle_buttons()
 
-    def notify_message_moved(self, uid: str) -> None:
-        if uid != self._message_uid:
+    def notify_message_moved(self, account_uid: str, folder_name: str, uid: str) -> None:
+        if not self.shows_message(account_uid, folder_name, uid):
             return
         self.close()
 
@@ -482,7 +496,9 @@ class ReaderWindow(Adw.ApplicationWindow):
             self._current_message["flags"] = current_flags
         self._reader_pane.update_message_flags(flags)
         self._refresh_flag_toggle_buttons()
-        self._on_flags_updated(self._message_uid, flags)
+        self._on_flags_updated(
+            self._account.uid, self._folder_name, self._message_uid, flags
+        )
         return False
 
     def _on_reply(self, *_args) -> None:
