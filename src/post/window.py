@@ -3241,7 +3241,16 @@ class MainWindow(Adw.ApplicationWindow):
         messages = list(self._current_folder_messages)
         uid = str(message.get("uid") or "")
         if previous_uid and previous_uid != uid:
-            messages = [item for item in messages if item.get("uid") != previous_uid]
+            # An ID change keeps the row where it was (#607).
+            for index, item in enumerate(messages):
+                if item.get("uid") == previous_uid:
+                    messages[index] = dict(message)
+                    self._current_folder_messages = [
+                        item
+                        for position, item in enumerate(messages)
+                        if position == index or item.get("uid") != uid
+                    ]
+                    return
         for index, item in enumerate(messages):
             if item.get("uid") == uid:
                 messages[index] = dict(message)
@@ -3360,6 +3369,21 @@ class MainWindow(Adw.ApplicationWindow):
                     account_uid=str(account_uid),
                     folder_name=str(folder_name),
                 )
+            elif updated.get("_message_id"):
+                # A folder row is keyed by its MessageId, which holds the uid:
+                # re-key it, or the row keeps the old key while the selection
+                # moves to the new one (#607).
+                list_account = updated.get("_list_account_uid") or (
+                    self._current_account.uid if self._current_account else None
+                )
+                list_folder = updated.get("_list_folder") or self._current_folder
+                if list_account and list_folder:
+                    updated = annotate_message_id(
+                        updated,
+                        account_uid=str(list_account),
+                        folder_name=str(list_folder),
+                    )
+                    folder_name = list_folder
             self._message_list_view.upsert_message(
                 updated,
                 folder_name=str(folder_name or self._current_folder or ""),
@@ -7434,9 +7458,9 @@ class MainWindow(Adw.ApplicationWindow):
                 self._current_message["flags"] = current_flags
                 self._reader_pane.update_message_flags(dict(flags))
             location = self._message_location_for_list_key(list_key)
-            reader_uid = location[2] if location is not None else list_key
-            for window in self._reader_windows:
-                window.notify_flags_updated(reader_uid, dict(flags))
+            if location is not None:
+                for window in self._reader_windows:
+                    window.notify_flags_updated(*location, dict(flags))
         return True
 
     def _update_message_flags_in_folder_cache(
@@ -9294,9 +9318,9 @@ class MainWindow(Adw.ApplicationWindow):
                 self._reader_pane.update_message_flags(dict(flags))
 
             location = self._message_location_for_list_key(list_key)
-            reader_uid = location[2] if location is not None else list_key
-            for window in self._reader_windows:
-                window.notify_flags_updated(reader_uid, dict(flags))
+            if location is not None:
+                for window in self._reader_windows:
+                    window.notify_flags_updated(*location, dict(flags))
 
         for account_uid, folder_name, unread, total in folder_count_updates:
             self._suppress_sync_list_reload = (account_uid, folder_name)
@@ -10035,15 +10059,35 @@ class MainWindow(Adw.ApplicationWindow):
             folder_name=folder_name,
         )
 
-    def _on_reader_window_flags_updated(self, uid: str, flags: dict) -> None:
-        # Reader windows report Camel message UIDs; map back to the list key
-        # used by the message list (plain uid or search row key).
-        list_key = uid
-        if self._current_folder_messages:
-            for message in self._current_folder_messages:
-                if str(message.get("uid") or "") == uid:
-                    list_key = self._message_list_key(message)
-                    break
+    def _list_key_for_message(
+        self, account_uid: str, folder_name: str, uid: str
+    ) -> str | None:
+        """The list row showing that message, if the list has it.
+
+        UIDs repeat across folders and accounts, so the row must match all
+        three, not just the uid (#607).
+        """
+        for message in self._current_folder_messages or []:
+            if str(message.get("uid") or "") != uid:
+                continue
+            list_key = self._message_list_key(message)
+            if self._message_location_for_list_key(list_key) == (
+                account_uid,
+                folder_name,
+                uid,
+            ):
+                return list_key
+        return None
+
+    def _on_reader_window_flags_updated(
+        self, account_uid: str, folder_name: str, uid: str, flags: dict
+    ) -> None:
+        # Other reader windows on the same message follow too.
+        for window in self._reader_windows:
+            window.notify_flags_updated(account_uid, folder_name, uid, dict(flags))
+        list_key = self._list_key_for_message(account_uid, folder_name, uid)
+        if list_key is None:
+            return
         self._message_list_view.update_message_flags(list_key, flags)
         self._update_message_flags_in_folder_cache(list_key, flags)
         if list_key == self._current_message_uid and self._current_message is not None:
@@ -10060,11 +10104,9 @@ class MainWindow(Adw.ApplicationWindow):
         msg: dict,
     ) -> None:
         if (
-            self._current_account
-            and self._current_folder
-            and self._current_account.uid == account_uid
-            and self._current_folder == folder_name
-            and self._current_message_uid == uid
+            self._current_message_uid is not None
+            and self._message_location_for_list_key(self._current_message_uid)
+            == (account_uid, folder_name, uid)
         ):
             self._current_message = msg
             body = {
@@ -10080,14 +10122,16 @@ class MainWindow(Adw.ApplicationWindow):
             )
             self._reader_pane.set_actions_sensitive(True)
             if (msg.get("flags") or {}).get("seen"):
-                self._mark_message_read(uid)
+                # The list row is keyed by its list key, not the bare uid.
+                self._mark_message_read(self._current_message_uid)
 
     def _notify_reader_windows_message_moved(self, uids: list[str]) -> None:
         for list_key in uids:
             location = self._message_location_for_list_key(list_key)
-            message_uid = location[2] if location is not None else list_key
-            for window in self._reader_windows:
-                window.notify_message_moved(message_uid)
+            if location is None:
+                continue
+            for window in list(self._reader_windows):
+                window.notify_message_moved(*location)
 
     def _open_uri_externally(self, uri: str) -> None:
         open_uri_externally(
