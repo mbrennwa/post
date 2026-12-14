@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from urllib.parse import unquote
 
+from . import folder_role_registry
+
 
 def format_folder_label(
     display: str,
@@ -201,22 +203,28 @@ def find_trash_folder(
 
 
 def filter_sidebar_folders(folders: list[dict]) -> list[dict]:
-    """Hide empty Camel virtual folders when a real folder exists."""
+    """Hide Camel's virtual Trash and Junk when a real folder has that role.
+
+    The real folder is found by its role, so a translated name such as
+    ``Papierkorb`` counts (#568); the English name is the fallback.
+    """
     hidden: set[str] = set()
-    for label in ("trash", "junk"):
+    for label, folder_type in (("trash", _TYPE_TRASH), ("junk", _TYPE_JUNK)):
+
+        def is_kind(folder: dict) -> bool:
+            if int(folder.get("flags") or 0) & _TYPE_MASK == folder_type:
+                return True
+            return (folder.get("display_name") or "").strip().lower() == label
+
         real_exists = any(
-            (folder.get("display_name") or "").strip().lower() == label
-            and not is_virtual_folder(folder.get("full_name"))
+            is_kind(folder) and not is_virtual_folder(folder.get("full_name"))
             for folder in folders
         )
         if not real_exists:
             continue
         for folder in folders:
             full_name = folder.get("full_name") or ""
-            if (
-                is_virtual_folder(full_name)
-                and (folder.get("display_name") or "").strip().lower() == label
-            ):
+            if is_virtual_folder(full_name) and is_kind(folder):
                 hidden.add(full_name)
     if not hidden:
         return folders
@@ -460,13 +468,17 @@ def is_drafts_folder_name(
     folder_name: str,
     *,
     type_mask: int = 64512,
+    account_uid: str | None = None,
 ) -> bool:
     """Return True when folder_name refers to a Drafts folder."""
     for folder in folders:
         if folder.get("full_name") == folder_name:
             return is_drafts_folder(folder, type_mask=type_mask)
     base = folder_name.rsplit("/", 1)[-1].lower()
-    return base in _DRAFTS_NAME_FALLBACKS
+    if base in _DRAFTS_NAME_FALLBACKS:
+        return True
+    # A translated Drafts folder whose role is known (#568).
+    return folder_role_registry.role_of(folder_name, account_uid) == _TYPE_DRAFTS
 
 
 def is_sent_folder(folder: dict, *, type_mask: int = 64512) -> bool:
@@ -505,10 +517,17 @@ def is_sent_folder_name(
     return is_sent_folder_name_fallback(folder_name)
 
 
-def is_sent_folder_name_fallback(folder_name: str) -> bool:
-    """Return True when *folder_name* looks like a Sent folder (name only)."""
+def is_sent_folder_name_fallback(
+    folder_name: str, account_uid: str | None = None
+) -> bool:
+    """Return True when *folder_name* looks like a Sent folder.
+
+    Without the folder list: an English name, or a known Sent role (#568).
+    """
     base = folder_name.rsplit("/", 1)[-1].lower()
-    return base in _SENT_NAME_FALLBACKS
+    if base in _SENT_NAME_FALLBACKS:
+        return True
+    return folder_role_registry.role_of(folder_name, account_uid) == _TYPE_SENT
 
 
 def sidebar_folder_label_unread(

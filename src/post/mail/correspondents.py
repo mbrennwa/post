@@ -97,17 +97,22 @@ def _correspondent_from_display(
     )
 
 
-def folder_feeds_correspondents(folder_name: str | None) -> bool:
-    """False for Junk, Drafts, Outbox, and virtual/local helper folders (#313)."""
+def folder_feeds_correspondents(
+    folder_name: str | None, account_uid: str | None = None
+) -> bool:
+    """False for Junk, Drafts, Outbox, and virtual/local helper folders (#313).
+
+    Junk and Drafts are recognised by name or by known role (#568).
+    """
     if not folder_name:
         return False
     if is_post_outbox_folder(folder_name) or is_post_local_folder(folder_name):
         return False
     if is_virtual_folder(folder_name):
         return False
-    if is_junk_folder_name(folder_name):
+    if is_junk_folder_name(folder_name, account_uid):
         return False
-    if is_drafts_folder_name([], folder_name):
+    if is_drafts_folder_name([], folder_name, account_uid=account_uid):
         return False
     return True
 

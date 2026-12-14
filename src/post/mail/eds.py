@@ -42,6 +42,7 @@ from gi.repository import Camel, EDataServer, GLib, Gio
 from . import correspondent_cache
 from . import folder_index_cache
 from . import folder_role_cache
+from . import folder_role_registry
 from . import folder_status_cache
 from . import graph_folder_counts
 from . import graph_messages
@@ -1735,7 +1736,10 @@ class MailService:
             names.append(name)
 
         def sort_key(name: str) -> tuple[int, str]:
-            return (offline_folder_priority(name), name.lower())
+            return (
+                offline_folder_priority(name, account_uid=account_uid),
+                name.lower(),
+            )
 
         return sorted(names, key=sort_key)
 
@@ -2872,6 +2876,8 @@ class MailService:
         service = cls(registry=registry)
         if account_uid:
             service._helper_bound_account_uid = account_uid
+            # The helper may check folder roles before it lists folders (#568).
+            folder_role_registry.load_saved_server_roles(account_uid)
         service._ensure_mail_io_callbacks()
         service._drop_orphan_account_caches()
         service._reload_pending_local_removals_from_disk()
@@ -3582,6 +3588,8 @@ class MailService:
             if not should_list_local_account(source):
                 continue
             accounts.append(self._mail_account_from_source(source))
+            # Roles the server reported last time, until folders are listed (#568).
+            folder_role_registry.load_saved_server_roles(uid)
 
         order = {
             "microsoft365": 0,
@@ -6847,7 +6855,7 @@ class MailService:
         clears the contribution only with ``confirmed_empty``; otherwise the
         previous contribution is kept.
         """
-        if not folder_feeds_correspondents(folder_name):
+        if not folder_feeds_correspondents(folder_name, account_uid):
             return
         if not messages and not confirmed_empty:
             return
@@ -6894,7 +6902,9 @@ class MailService:
                     names.add(folder_name)
         for folder_name in folder_index_cache.cached_folder_names(account_uid):
             names.add(folder_name)
-        return [name for name in names if folder_feeds_correspondents(name)]
+        return [
+            name for name in names if folder_feeds_correspondents(name, account_uid)
+        ]
 
     def _messages_for_correspondent_folder(
         self, account_uid: str, folder_name: str
@@ -6943,18 +6953,23 @@ class MailService:
     ) -> list[dict]:
         if camel_helpers_enabled():
             # Cancellable is local to the helper process; UI passes None over IPC.
-            return self._camel_helper_call(
+            result = self._camel_helper_call(
                 "list_folders", account_uid, [account_uid], {}
             )
-        if is_mail_io_thread():
-            return self._list_folders_unlocked(
+        elif is_mail_io_thread():
+            result = self._list_folders_unlocked(
                 account_uid, cancellable=cancellable
             )
-        return run_on_mail_thread(
-            self._list_folders_unlocked,
-            account_uid,
-            cancellable=cancellable,
-        )
+        else:
+            result = run_on_mail_thread(
+                self._list_folders_unlocked,
+                account_uid,
+                cancellable=cancellable,
+            )
+        # Name-only checks (heavy folders, counts, styling) use these roles,
+        # so a translated Trash or Archive is handled as one (#568).
+        folder_role_registry.note_folder_tree(account_uid, result)
+        return result
 
     def _server_folder_roles_unlocked(
         self,
@@ -6997,8 +7012,11 @@ class MailService:
                 with self._lock:
                     self._server_folder_roles[account_uid] = roles
                 folder_role_cache.save(account_uid, roles)
+                folder_role_registry.note_server_roles(account_uid, roles)
                 return roles
-        return folder_role_cache.load(account_uid)
+        saved = folder_role_cache.load(account_uid)
+        folder_role_registry.note_server_roles(account_uid, saved)
+        return saved
 
     def _configured_folder_roles(self, account_uid: str) -> dict[int, str]:
         """Drafts and Archive folders chosen in the account settings."""
