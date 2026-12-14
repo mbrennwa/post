@@ -381,6 +381,7 @@ class MailSidebar:
         return is_drafts_folder_name(
             self._account_folders.get(account_uid, []),
             folder_name,
+            account_uid=account_uid,
         )
 
     def drafts_folder_name(self, account_uid: str) -> str | None:

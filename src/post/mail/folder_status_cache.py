@@ -136,7 +136,7 @@ def scrub_if_summary_echo(
     """Remove a high-water mark that only echoes the local index (#208)."""
     # Trash/Junk STATUS is often <1000; the Archive echo heuristic must not
     # wipe those legitimate totals.
-    if is_trash_or_junk_folder_name(folder_name):
+    if is_trash_or_junk_folder_name(folder_name, account_uid):
         return
     existing = load(account_uid, folder_name)
     if existing is None:
@@ -182,7 +182,7 @@ def observe(
             return unread, total
         # Trash/Junk: trusted STATUS may be small; persist it so the sidebar
         # can show counts / drop "(working…)" instead of a permanent blank.
-        if is_trash_or_junk_folder_name(folder_name):
+        if is_trash_or_junk_folder_name(folder_name, account_uid):
             _save(account_uid, folder_name, unread, total)
             return unread, total
         # Archive / All Mail: refuse summary-sized first lock-in.
@@ -198,7 +198,7 @@ def observe(
     prev_unread, prev_total = existing
     if total > prev_total:
         if (
-            not is_trash_or_junk_folder_name(folder_name)
+            not is_trash_or_junk_folder_name(folder_name, account_uid)
             and local_indexed is not None
             and looks_like_summary_echo(total, local_indexed)
         ):

@@ -10,6 +10,8 @@ from collections.abc import Hashable
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
+from . import folder_role_registry as roles
+
 _K = TypeVar("_K", bound=Hashable)
 _V = TypeVar("_V")
 
@@ -42,41 +44,62 @@ def _folder_leaf_name(folder_name: str | None) -> str:
     return lower.rsplit("/", 1)[-1]
 
 
-def is_archive_folder_name(folder_name: str | None) -> bool:
-    """True for Archive / All Mail (often tens of thousands of messages)."""
+def is_archive_folder_name(
+    folder_name: str | None, account_uid: str | None = None
+) -> bool:
+    """True for Archive / All Mail (often tens of thousands of messages).
+
+    Matches English names, or a folder whose known role is Archive (#568).
+    """
     if not folder_name:
         return False
     lower = folder_name.strip().lower().replace("\\", "/")
     leaf = lower.rsplit("/", 1)[-1]
     if leaf in _ARCHIVE_LEAVES:
         return True
-    return "[google mail]/all mail" in lower or "[gmail]/all mail" in lower
+    if "[google mail]/all mail" in lower or "[gmail]/all mail" in lower:
+        return True
+    return roles.role_of(folder_name, account_uid) == roles.TYPE_ARCHIVE
 
 
-def is_junk_folder_name(folder_name: str | None) -> bool:
+def is_junk_folder_name(
+    folder_name: str | None, account_uid: str | None = None
+) -> bool:
     """True for Junk / Spam (skipped by compose autocomplete, #313)."""
     if not folder_name:
         return False
-    return _folder_leaf_name(folder_name) in _JUNK_LEAVES
+    if _folder_leaf_name(folder_name) in _JUNK_LEAVES:
+        return True
+    return roles.role_of(folder_name, account_uid) == roles.TYPE_JUNK
 
 
-def is_trash_or_junk_folder_name(folder_name: str | None) -> bool:
+def is_trash_or_junk_folder_name(
+    folder_name: str | None, account_uid: str | None = None
+) -> bool:
     """True for Trash / Junk / Spam (often legitimately under 1000 messages)."""
     if not folder_name:
         return False
     leaf = _folder_leaf_name(folder_name)
-    return leaf in _TRASH_LEAVES or leaf in _JUNK_LEAVES
+    if leaf in _TRASH_LEAVES or leaf in _JUNK_LEAVES:
+        return True
+    return roles.role_of(folder_name, account_uid) in (
+        roles.TYPE_TRASH,
+        roles.TYPE_JUNK,
+    )
 
 
-def is_heavy_folder_name(folder_name: str | None) -> bool:
+def is_heavy_folder_name(
+    folder_name: str | None, account_uid: str | None = None
+) -> bool:
     """Return True for folders where a full Camel reindex often OOMs (#189/#208).
 
     Includes Archive / All Mail, Trash, and Junk — valuable mail can land in
-    Trash/Junk by accident and must still be indexed for list/search.
+    Trash/Junk by accident and must still be indexed for list/search. A
+    translated name counts when its role is known (#568).
     """
-    return is_archive_folder_name(folder_name) or is_trash_or_junk_folder_name(
-        folder_name
-    )
+    return is_archive_folder_name(
+        folder_name, account_uid
+    ) or is_trash_or_junk_folder_name(folder_name, account_uid)
 
 
 def is_moved_provisional(message: dict[str, Any] | None) -> bool:
@@ -103,6 +126,7 @@ def offline_folder_priority(
     type_archive: int = 0,
     type_trash: int = 0,
     type_junk: int = 0,
+    account_uid: str | None = None,
 ) -> int:
     """Return offline backfill priority (lower runs first).
 
@@ -124,6 +148,14 @@ def offline_folder_priority(
     if leaf in _ARCHIVE_LEAVES:
         return OFFLINE_PRIORITY_ARCHIVE
     if "[google mail]/all mail" in lower or "[gmail]/all mail" in lower:
+        return OFFLINE_PRIORITY_ARCHIVE
+    # Camel's folder flags lack the server role on IMAP (#568).
+    role = roles.role_of(folder_name, account_uid)
+    if role == roles.TYPE_JUNK:
+        return OFFLINE_PRIORITY_JUNK
+    if role == roles.TYPE_TRASH:
+        return OFFLINE_PRIORITY_TRASH
+    if role == roles.TYPE_ARCHIVE:
         return OFFLINE_PRIORITY_ARCHIVE
     return OFFLINE_PRIORITY_ORDINARY
 

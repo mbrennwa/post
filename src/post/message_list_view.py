@@ -702,7 +702,7 @@ class VirtualMessageList(Gtk.ScrolledWindow):
         else:
             sender = message.get("from") or ""
         unread = message_is_unread(message) and not is_sent_folder_name_fallback(
-            folder_name or ""
+            folder_name or "", self._drag_account_uid
         )
         flags = message.get("flags") or {}
 
