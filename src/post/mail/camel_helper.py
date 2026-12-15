@@ -81,6 +81,72 @@ ALLOWED_METHODS = frozenset(
 )
 
 
+# How long a sign-in waits for the user to answer the password dialog.
+_PASSWORD_PROMPT_TIMEOUT_SECONDS = 600.0
+
+
+class PasswordPrompter:
+    """Ask the window process for a password (#610).
+
+    Camel signs in inside this helper, which cannot show a dialog. The prompt
+    goes out as a ``password_prompt`` event; the window shows its dialog and
+    answers with a ``password_reply`` message on stdin.
+    """
+
+    def __init__(self, write: Any) -> None:
+        self._write = write
+        self._lock = threading.Lock()
+        self._waiting: dict[str, dict[str, Any]] = {}
+
+    def __call__(
+        self,
+        account_label: str,
+        mechanism: str | None,
+        reason: str | None = None,
+        service_uid: str | None = None,
+    ) -> str | None:
+        import uuid
+
+        prompt_id = uuid.uuid4().hex
+        slot: dict[str, Any] = {"event": threading.Event(), "password": None}
+        with self._lock:
+            self._waiting[prompt_id] = slot
+        try:
+            self._write(
+                {
+                    "type": "event",
+                    "event": "password_prompt",
+                    "prompt_id": prompt_id,
+                    "account_label": account_label,
+                    "mechanism": mechanism,
+                    "reason": reason,
+                    "service_uid": service_uid,
+                }
+            )
+            if not slot["event"].wait(_PASSWORD_PROMPT_TIMEOUT_SECONDS):
+                log.warning("password prompt got no answer for %s", account_label)
+                return None
+            password = slot["password"]
+            return password if isinstance(password, str) and password else None
+        finally:
+            with self._lock:
+                self._waiting.pop(prompt_id, None)
+
+    def answer(self, msg: dict[str, Any]) -> None:
+        with self._lock:
+            slot = self._waiting.get(str(msg.get("prompt_id") or ""))
+        if slot is not None:
+            slot["password"] = msg.get("password")
+            slot["event"].set()
+
+    def cancel_all(self) -> None:
+        """Release every waiting sign-in (the window went away)."""
+        with self._lock:
+            slots = list(self._waiting.values())
+        for slot in slots:
+            slot["event"].set()
+
+
 def _configure_logging() -> None:
     level_name = (os.environ.get("POST_LOG_LEVEL") or "WARNING").upper()
     level = getattr(logging, level_name, logging.WARNING)
@@ -381,6 +447,12 @@ def main(argv: list[str] | None = None) -> int:
         set_helper_event_sink(lambda event: write_message(stdout, event))
     except Exception:
         log.debug("could not install helper event sink", exc_info=True)
+    # Passwords are asked for in the window, which can show a dialog (#610).
+    prompter = PasswordPrompter(lambda event: write_message(stdout, event))
+    try:
+        mail.set_password_prompt(prompter)
+    except Exception:
+        log.debug("could not install helper password prompt", exc_info=True)
     write_message(
         stdout,
         {"type": "ready", "account_uid": account_uid, "pid": os.getpid()},
@@ -397,11 +469,18 @@ def main(argv: list[str] | None = None) -> int:
                     msg = read_message(stdin)
                 except Exception:
                     log.exception("IPC read failed")
+                    prompter.cancel_all()
                     incoming.put(None)
                     return
                 if msg is None:
+                    prompter.cancel_all()
                     incoming.put(None)
                     return
+                if msg.get("type") == "password_reply":
+                    # Answered here: the call that asked is still running and
+                    # the main loop only drains cancels meanwhile (#610).
+                    prompter.answer(msg)
+                    continue
                 incoming.put(msg)
         except Exception:
             log.exception("stdin reader crashed")

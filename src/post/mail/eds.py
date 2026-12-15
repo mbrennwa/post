@@ -2923,6 +2923,9 @@ class MailService:
             service._camel_pool.set_helper_event_callback(
                 service._on_helper_event
             )
+            service._camel_pool.set_password_prompt_callback(
+                service._answer_helper_password_prompt
+            )
         if camel_helpers_enabled():
             service._start_goa_attention_monitor()
         return service
@@ -2937,6 +2940,21 @@ class MailService:
         May run on a non-GTK thread.
         """
         self._message_download_listener = callback
+
+    def _answer_helper_password_prompt(
+        self, account_uid: str, event: dict[str, Any]
+    ) -> str | None:
+        """Show this process's password dialog for a helper's sign-in (#610)."""
+        prompt = self._password_prompt
+        if prompt is None:
+            return None
+        reason = event.get("reason")
+        return prompt(
+            str(event.get("account_label") or account_uid),
+            event.get("mechanism") if isinstance(event.get("mechanism"), str) else None,
+            reason if reason in ("check_mail", "send_mail") else None,  # type: ignore[arg-type]
+            str(event.get("service_uid") or "") or None,
+        )
 
     def _on_helper_event(self, account_uid: str, event: dict[str, Any]) -> None:
         if event.get("event") != "message_download":
