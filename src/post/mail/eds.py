@@ -376,6 +376,8 @@ _FLUSH_MAX_HARD_FAILURES_PER_PASS = 2
 # answered from the local copy (#549). Long enough that an idle helper answers
 # normally, short enough that Loading never lingers.
 _LOCAL_LIST_WAIT_SECONDS = 3.0
+# A folder search cancelled by a message read is run again this often (#609).
+_SEARCH_CANCEL_RETRIES = 2
 _LOCAL_LIST_PEEK_SECONDS = 3.0
 _INTERACTIVE_HELPER_METHODS = frozenset(
     {
@@ -445,6 +447,14 @@ class MessageUnavailableReason:
     # The helper stayed busy with another call (for example a queue flush) for
     # the whole wait. The server was not contacted, so this is not a timeout (#549).
     HELPER_BUSY = "helper_busy"
+
+
+class SearchCancelled(RuntimeError):
+    """A folder search was cancelled before it finished (#609).
+
+    Raised instead of returning an empty result, so a cancelled folder is not
+    read as "no matches". The helper sends the class name as ``error_type``.
+    """
 
 
 class MessageNotAvailableError(LookupError):
@@ -1153,6 +1163,8 @@ class MailService:
     _folder_search_state_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False
     )
+    # Bumped by each helper search; an older search loop stops (#609).
+    _helper_search_generation: int = field(default=0, init=False, repr=False)
     _sync_setup_cancel: Callable[[], None] | None = field(
         default=None, init=False, repr=False
     )
@@ -8193,7 +8205,11 @@ class MailService:
             # A local-only list (``sync=False``) asks for what this machine
             # already has. If the helper is tied up in something long, answer
             # from the local copy instead of showing Loading for minutes (#549).
-            local_only = not sync
+            # A full list selects messages for a bulk action (Archive read
+            # messages, ...). It must come from the helper's summary, never from
+            # Post's on-disk index, which may hold messages no longer there
+            # (#461, #609).
+            local_only = not sync and not full
             try:
                 result = self._camel_helper_call(
                     "get_folder_messages",
@@ -8607,7 +8623,11 @@ class MailService:
                     else ()
                 )
                 if cancellable.is_cancelled():
-                    return ([], unread, 0, source, *extra)
+                    # e.g. a message read preempted the helper. An empty list
+                    # here would read as "no matches" in this folder (#609).
+                    raise SearchCancelled(
+                        f"Search of {folder_name} was cancelled"
+                    )
                 return (filtered, unread, len(filtered), source, *extra)
         finally:
             self._clear_helper_op_cancellable(cancellable)
@@ -8978,6 +8998,14 @@ class MailService:
         ``on_complete`` so "no results" is not read as "nothing there" (#621).
         """
         terms = self._search_terms_payload(query)
+        with self._folder_search_state_lock:
+            self._helper_search_generation += 1
+            generation = self._helper_search_generation
+
+        def superseded() -> bool:
+            # A newer search started: stop calling the helpers, so later work
+            # does not queue behind a search nobody waits for (#609).
+            return self._helper_search_generation != generation
 
         def run() -> None:
             failures: list[Exception] = []
@@ -9019,19 +9047,15 @@ class MailService:
             ):
                 summary_count: int | None = None
                 for part in parts:
+                    if superseded():
+                        return
                     try:
-                        result = self._camel_helper_call(
-                            "search_folder_messages",
-                            job_account,
-                            [job_account, job_folder],
-                            {
-                                "terms": terms,
-                                "sync": False,
-                                "part": part,
-                                "with_coverage": True,
-                            },
+                        result = self._helper_search_part(
+                            job_account, job_folder, terms, part, superseded
                         )
                     except Exception as exc:
+                        if superseded():
+                            return
                         log.warning(
                             "Helper search failed for %s/%s part=%s: %s",
                             job_account,
@@ -9042,6 +9066,8 @@ class MailService:
                         log.debug("Helper search failure detail", exc_info=True)
                         failures.append(exc)
                         continue
+                    if superseded():
+                        return
                     calls_ok += 1
                     messages: list[dict] = []
                     if isinstance(result, (list, tuple)) and result:
@@ -9096,6 +9122,8 @@ class MailService:
                             folders_total=folders_total,
                         )
                     )
+            if superseded():
+                return
             if failures and calls_ok == 0:
                 # Nothing could be searched. Report the failure; an empty
                 # result list would read as "No Matches".
@@ -9125,6 +9153,45 @@ class MailService:
             ).start()
         else:
             run()
+
+    def _helper_search_part(
+        self,
+        account_uid: str,
+        folder_name: str,
+        terms: list[dict],
+        part: str,
+        superseded: Callable[[], bool],
+    ) -> Any:
+        """Search one folder part in the helper; retry if a read cancelled it.
+
+        Opening a message preempts the helper and cancels a running search
+        (#494). That folder is searched again rather than dropped (#609).
+        """
+        attempt = 0
+        while True:
+            try:
+                return self._camel_helper_call(
+                    "search_folder_messages",
+                    account_uid,
+                    [account_uid, folder_name],
+                    {
+                        "terms": terms,
+                        "sync": False,
+                        "part": part,
+                        "with_coverage": True,
+                    },
+                )
+            except CamelHelperError as exc:
+                cancelled = getattr(exc, "error_type", "") == "SearchCancelled"
+                attempt += 1
+                if not cancelled or attempt > _SEARCH_CANCEL_RETRIES or superseded():
+                    raise
+                log.info(
+                    "Search of %s/%s was cancelled; searching it again (%d)",
+                    account_uid,
+                    folder_name,
+                    attempt,
+                )
 
     def start_search_all_messages(
         self,
@@ -15206,15 +15273,16 @@ class MailService:
         index = self._folder_indexes.get(key)
         if index is None:
             cached = folder_index_cache.load(account_uid, folder_name)
-            if cached is not None:
-                existing, unread, total = cached
-                index = _FolderMessageIndex(
-                    messages=list(existing),
-                    unread=unread,
-                    total=total,
-                )
-            else:
-                index = _FolderMessageIndex(messages=[], unread=0, total=0)
+            if cached is None:
+                # No index to patch. One made of the restored rows alone would
+                # be taken for the folder's contents (#609).
+                return -1, -1
+            existing, unread, total = cached
+            index = _FolderMessageIndex(
+                messages=list(existing),
+                unread=unread,
+                total=total,
+            )
             self._store_folder_index(account_uid, folder_name, index)
 
         existing_uids = {
@@ -16856,12 +16924,11 @@ class MailService:
                 self._store_folder_index(account_uid, dest_name, index)
 
         if index is None:
-            # No prior cache — seed from the moved messages only (do not pull a
-            # partial Camel Archive summary that would poison disk cache).
-            if not source_messages and not destination_uids:
-                return -1, -1
-            index = _FolderMessageIndex(messages=[], unread=0, total=0)
-            self._store_folder_index(account_uid, dest_name, index)
+            # No prior cache. Do not create one from the moved messages alone:
+            # it would be taken for the folder's contents, and the folder would
+            # list only those until a refresh (#609). Opening the folder builds
+            # its index from Camel; counts come from the next poll.
+            return -1, -1
 
         by_order = list(source_messages)
         new_messages: list[dict] = []
