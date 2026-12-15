@@ -14,6 +14,8 @@ import uuid
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
+from .file_lock import InterProcessLock
+
 log = logging.getLogger(__name__)
 
 OperationType = Literal[
@@ -69,11 +71,27 @@ def operations_dir() -> str:
     return os.path.join(os.path.expanduser("~"), ".config", "post", "operations")
 
 
+# One lock for every read-modify-write of the queue, across the window and
+# the account helpers. Without it, UIDs merged into an operation while a
+# helper was claiming it were deleted unexecuted (#605).
+_queue_lock = InterProcessLock(lambda: os.path.join(operations_dir(), ".lock"))
+
+
+def queue_lock():
+    """Context manager holding the queue lock (reentrant in one process)."""
+    return _queue_lock.held()
+
+
 def new_operation_queue_id() -> str:
     return f"{int(time.time() * 1_000_000)}-{uuid.uuid4().hex}"
 
 
 def enqueue_operation(operation: QueuedOperation, *, queue_id: str | None = None) -> str:
+    with queue_lock():
+        return _write_operation(operation, queue_id)
+
+
+def _write_operation(operation: QueuedOperation, queue_id: str | None) -> str:
     directory = operations_dir()
     os.makedirs(directory, exist_ok=True)
     queue_id = queue_id or new_operation_queue_id()
@@ -109,15 +127,19 @@ def flush_lease_path(queue_id: str) -> str:
     return os.path.join(operations_dir(), f"{queue_id}.flushing")
 
 
-def acquire_flush_lease(queue_id: str) -> None:
-    """Mark ``queue_id`` in-flight so the UI process does not coalesce into it (#503)."""
+def acquire_flush_lease(queue_id: str, account_uid: str = "") -> None:
+    """Mark ``queue_id`` in-flight so the UI process does not coalesce into it (#503).
+
+    The lease names its account, so a dead helper's leases can be released
+    without touching other accounts' (#605).
+    """
     directory = operations_dir()
     os.makedirs(directory, exist_ok=True)
     path = flush_lease_path(queue_id)
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".post-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(f"{time.time()}\n")
+            handle.write(f"{time.time()}\n{account_uid}\n")
         os.replace(tmp_path, path)
     finally:
         if os.path.exists(tmp_path):
@@ -147,9 +169,74 @@ def list_flush_leased_ids() -> set[str]:
 
 
 def release_all_flush_leases() -> None:
-    """Drop every flush lease (helper crash / respawn, #503 Phase 4)."""
-    for queue_id in list(list_flush_leased_ids()):
-        release_flush_lease(queue_id)
+    """Drop every flush lease (#503 Phase 4)."""
+    with queue_lock():
+        for queue_id in list(list_flush_leased_ids()):
+            release_flush_lease(queue_id)
+
+
+def _lease_account(queue_id: str) -> str | None:
+    """Account named by a lease; None when the lease does not say."""
+    try:
+        with open(flush_lease_path(queue_id), encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return None
+    account = lines[1].strip() if len(lines) > 1 else ""
+    return account or None
+
+
+def _operation_account(queue_id: str) -> str | None:
+    path = os.path.join(operations_dir(), f"{queue_id}.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return str(data["account_uid"])
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def release_flush_leases_for_account(account_uid: str) -> list[str]:
+    """Drop the flush leases of one account (its helper died, #605).
+
+    Other accounts' helpers may be flushing right now; their leases stay. A
+    lease whose operation is gone is released too.
+    """
+    released: list[str] = []
+    with queue_lock():
+        for queue_id in list(list_flush_leased_ids()):
+            owner = _lease_account(queue_id) or _operation_account(queue_id)
+            if owner is None or owner == account_uid:
+                release_flush_lease(queue_id)
+                released.append(queue_id)
+    return released
+
+
+def load_queued_operation(queue_id: str) -> QueuedOperation | None:
+    path = os.path.join(operations_dir(), f"{queue_id}.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            return None
+        return QueuedOperation.from_dict(data)
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def claim_queued_operation(queue_id: str, account_uid: str = "") -> QueuedOperation | None:
+    """Take the flush lease and read the operation as it is now (#605).
+
+    Under the queue lock, so no UIDs can be merged between reading and
+    leasing: the caller runs exactly what it will later remove. Returns None
+    (and holds no lease) when the operation is gone.
+    """
+    with queue_lock():
+        operation = load_queued_operation(queue_id)
+        if operation is None:
+            return None
+        acquire_flush_lease(queue_id, account_uid or operation.account_uid)
+        return operation
 
 
 def coalesce_or_enqueue_operation(
@@ -162,6 +249,14 @@ def coalesce_or_enqueue_operation(
     ``skip_ids`` are operations currently executing (do not merge into them).
     Disk flush leases from the helper process are always skipped (#503).
     """
+    with queue_lock():
+        return _coalesce_or_enqueue_locked(operation, skip_ids)
+
+
+def _coalesce_or_enqueue_locked(
+    operation: QueuedOperation,
+    skip_ids: set[str] | frozenset[str] | None,
+) -> str:
     skip = set(skip_ids or ())
     skip.update(list_flush_leased_ids())
     # Walk from the newest operation to the oldest. Merging into an older
@@ -234,11 +329,12 @@ def list_queued_operations() -> list[tuple[str, QueuedOperation]]:
 
 def remove_queued_operation(queue_id: str) -> None:
     path = os.path.join(operations_dir(), f"{queue_id}.json")
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
-    release_flush_lease(queue_id)
+    with queue_lock():
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        release_flush_lease(queue_id)
 
 
 def remove_uids_from_queued_operations(
@@ -258,6 +354,19 @@ def remove_uids_from_queued_operations(
     if not wanted:
         return {"cancelled_uids": [], "in_flight_uids": []}
 
+    with queue_lock():
+        return _remove_uids_locked(
+            account_uid, folder_name, wanted, op_types, skip_ids
+        )
+
+
+def _remove_uids_locked(
+    account_uid: str,
+    folder_name: str,
+    wanted: set[str],
+    op_types: frozenset[str] | set[str] | None,
+    skip_ids: set[str] | frozenset[str] | None,
+) -> dict[str, list[str]]:
     transfer_types = op_types or frozenset(
         {"archive", "move_to_trash", "move_to_folder"}
     )
