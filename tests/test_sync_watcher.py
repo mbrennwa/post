@@ -15,7 +15,14 @@ from post.mail.sync_watcher import MailSyncWatcher
 
 
 class MailSyncWatcherTests(unittest.TestCase):
+    """Store setup in this process: only without account helpers."""
+
     def setUp(self) -> None:
+        patcher = mock.patch(
+            "post.mail.sync_watcher.camel_helpers_enabled", return_value=False
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.mail = mock.Mock()
         self.mail.get_store_for_sync_if_ready.return_value = object()
         self.mail.get_inbox_folder_name_cached.return_value = "INBOX"
@@ -90,6 +97,30 @@ class MailSyncWatcherTests(unittest.TestCase):
         ) as retry_mock:
             self.watcher._on_background_resume_retry()
         retry_mock.assert_called_once_with("background_resume")
+
+
+class HelperModeWatcherTests(unittest.TestCase):
+    """#610 item 2: with helpers, no store setup and no endless retry."""
+
+    @mock.patch("post.mail.sync_watcher.camel_helpers_enabled", return_value=True)
+    def test_no_setup_or_retry_with_helpers(self, _helpers) -> None:
+        mail = mock.Mock()
+        mail.get_store_for_sync_if_ready.return_value = None
+        watcher = MailSyncWatcher(
+            mail, on_folder_changed=mock.Mock(), on_folder_tree_changed=mock.Mock()
+        )
+        with mock.patch("post.mail.sync_watcher.GLib.timeout_add") as timeout_add:
+            watcher.set_accounts(["acct-1", "acct-2"])
+            watcher.start()
+            watcher.set_current_folder("acct-1", "INBOX")
+            watcher._on_background_resume_retry()
+            for call in timeout_add.call_args_list:
+                call.args[1]()  # a retry that fires sets up nothing either
+        mail.submit_background.assert_not_called()
+        mail.get_store_for_sync_if_ready.assert_not_called()
+        # Still running: the open-folder and count polls depend on it.
+        self.assertTrue(watcher.running)
+        watcher.stop()
 
 
 class MainWindowSyncRefreshTests(unittest.TestCase):

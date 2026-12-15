@@ -18,6 +18,7 @@ gi.require_version("GObject", "2.0")
 
 from gi.repository import Camel, Gio, GLib, GObject
 
+from .camel_runtime import camel_helpers_enabled
 from .eds import MailService
 from .folders import is_post_local_folder
 from .offline_settings import account_is_user_offline
@@ -119,6 +120,14 @@ class MailSyncWatcher:
             self._schedule_setup()
 
     def _schedule_setup(self) -> None:
+        if camel_helpers_enabled():
+            # Camel stores live in the account helpers, never in this process,
+            # so there is nothing to watch here. Setting up anyway found no
+            # store and retried every 0.5 s for as long as Post ran (#610).
+            # The open-folder, reconcile and folder-count polls, which run
+            # while this watcher is running, keep folders current.
+            search_trace("sync_watcher_setup_skipped", reason="camel_helpers")
+            return
         self._setup_generation += 1
         generation = self._setup_generation
         account_uids = list(self._account_uids)

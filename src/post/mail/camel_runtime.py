@@ -167,6 +167,13 @@ class AccountCamelRuntime:
     _on_event: Callable[[str, dict], None] | None = field(
         default=None, init=False, repr=False
     )
+    # (account_uid, prompt event) -> password or None. Camel signs in inside
+    # the helper, which cannot show a dialog, so it asks this process (#610).
+    _on_password_prompt: Callable[[str, dict], str | None] | None = field(
+        default=None, init=False, repr=False
+    )
+    # Password dialogs open for this helper; its calls do not time out meanwhile.
+    _prompts_open: int = field(default=0, init=False)
     _died_fired: bool = field(default=False, init=False)
     _busy_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False
@@ -199,6 +206,64 @@ class AccountCamelRuntime:
     ) -> None:
         """Receive progress events the helper pushes while a call runs (#537)."""
         self._on_event = callback
+
+    def set_password_prompt_callback(
+        self, callback: Callable[[str, dict], str | None] | None
+    ) -> None:
+        """Answer the helper's password requests (#610)."""
+        self._on_password_prompt = callback
+
+    def _prompt_open(self) -> bool:
+        with self._lock:
+            return self._prompts_open > 0
+
+    def _answer_password_prompt(self, msg: dict) -> None:
+        """Ask for a password on a worker thread and send the answer back.
+
+        Not on the reader thread: results and events must keep flowing while
+        the dialog is open.
+        """
+        prompt_id = msg.get("prompt_id")
+        with self._lock:
+            self._prompts_open += 1
+
+        def run() -> None:
+            password: str | None = None
+            try:
+                callback = self._on_password_prompt
+                if callback is not None:
+                    password = callback(self.account_uid, msg)
+            except Exception:
+                log.warning(
+                    "password prompt failed account=%s",
+                    self.account_uid,
+                    exc_info=True,
+                )
+            finally:
+                with self._lock:
+                    try:
+                        if self._proc is not None and self._proc.stdin is not None:
+                            write_message(
+                                self._proc.stdin,
+                                {
+                                    "type": "password_reply",
+                                    "prompt_id": prompt_id,
+                                    "password": password,
+                                },
+                            )
+                    except Exception:
+                        log.debug(
+                            "could not send password reply account=%s",
+                            self.account_uid,
+                            exc_info=True,
+                        )
+                    self._prompts_open = max(0, self._prompts_open - 1)
+
+        threading.Thread(
+            target=run,
+            name=f"camel-password-prompt-{self.account_uid[:8]}",
+            daemon=True,
+        ).start()
 
     def _dispatch_event(self, msg: dict) -> None:
         callback = self._on_event
@@ -326,7 +391,10 @@ class AccountCamelRuntime:
                 if msg is None:
                     break
                 if msg.get("type") == "event":
-                    self._dispatch_event(msg)
+                    if msg.get("event") == "password_prompt":
+                        self._answer_password_prompt(msg)
+                    else:
+                        self._dispatch_event(msg)
                     continue
                 if msg.get("type") != "result":
                     continue
@@ -725,7 +793,7 @@ class AccountCamelRuntime:
             except ValueError:
                 self._pending.pop(req_id, None)
                 raise
-        finished = event.wait(timeout=None if timeout is None else max(0.1, timeout))
+        finished = self._wait_for_result(event, timeout)
         if not finished:
             log.warning(
                 "camel helper timeout account=%s method=%s timeout=%s",
@@ -754,6 +822,25 @@ class AccountCamelRuntime:
                 details=details,
             )
         return msg.get("result")
+
+    def _wait_for_result(self, event: threading.Event, timeout: float | None) -> bool:
+        """Wait for a call's result; a password dialog pauses the timeout (#610).
+
+        The call is signing in and waits for the user. Killing the helper under
+        an open dialog would lose the password; the timeout starts over once
+        the dialog closes.
+        """
+        if timeout is None:
+            return event.wait()
+        limit = max(0.1, timeout)
+        deadline = time.monotonic() + limit
+        while True:
+            if event.wait(timeout=min(0.25, max(0.0, deadline - time.monotonic()))):
+                return True
+            if self._prompt_open():
+                deadline = time.monotonic() + limit
+            elif time.monotonic() >= deadline:
+                return event.is_set()
 
     def submit_worker(self, func: Callable[[], None]) -> None:
         """Run a UI-side worker for this account.
@@ -874,6 +961,9 @@ class CamelRuntimePool:
     _on_helper_event: Callable[[str, dict], None] | None = field(
         default=None, init=False, repr=False
     )
+    _on_password_prompt: Callable[[str, dict], str | None] | None = field(
+        default=None, init=False, repr=False
+    )
     # Set by shutdown_all: calls still in flight at quit must not start
     # helpers again (#644).
     _closed: bool = field(default=False, init=False)
@@ -901,6 +991,15 @@ class CamelRuntimePool:
             for runtime in self._runtimes.values():
                 runtime.set_event_callback(callback)
 
+    def set_password_prompt_callback(
+        self, callback: Callable[[str, dict], str | None] | None
+    ) -> None:
+        """Answer helpers' password requests in this process (#610)."""
+        self._on_password_prompt = callback
+        with self._lock:
+            for runtime in self._runtimes.values():
+                runtime.set_password_prompt_callback(callback)
+
     def get(self, account_uid: str) -> AccountCamelRuntime:
         with self._lock:
             if self._closed:
@@ -912,6 +1011,7 @@ class CamelRuntimePool:
                 self._runtimes[account_uid] = runtime
             runtime.set_started_callback(self._on_helper_started)
             runtime.set_event_callback(self._on_helper_event)
+            runtime.set_password_prompt_callback(self._on_password_prompt)
             return runtime
 
     def runtime_if_any(self, account_uid: str) -> AccountCamelRuntime | None:
