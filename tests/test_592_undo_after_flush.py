@@ -236,6 +236,13 @@ class GraphRestoreTests(_CacheDirTestCase):
         service = MailService(registry=mock.Mock())
         service._store_folder_index(
             "acct-1",
+            "Inbox",
+            _FolderMessageIndex(
+                messages=[{"uid": "inbox-old", "subject": "Older"}], unread=0, total=1
+            ),
+        )
+        service._store_folder_index(
+            "acct-1",
             "Archive",
             _FolderMessageIndex(
                 messages=[{"uid": "g-a", "subject": "Hello"}], unread=5, total=100
@@ -267,7 +274,9 @@ class GraphRestoreTests(_CacheDirTestCase):
         self.assertEqual(result["destination_folder"], "Inbox")
         self.assertEqual(result["destination_uids"], ["new-g-a"])
         inbox = service._folder_indexes[("acct-1", "Inbox")]
-        self.assertEqual([row["uid"] for row in inbox.messages], ["new-g-a"])
+        self.assertEqual(
+            [row["uid"] for row in inbox.messages], ["new-g-a", "inbox-old"]
+        )
         archive = service._folder_indexes[("acct-1", "Archive")]
         self.assertEqual(archive.messages, [])
         self.assertEqual((archive.unread, archive.total), (4, 99))
