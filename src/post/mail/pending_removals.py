@@ -17,6 +17,8 @@ import tempfile
 import time
 from typing import Iterable
 
+from .file_lock import InterProcessLock
+
 log = logging.getLogger(__name__)
 
 
@@ -24,6 +26,11 @@ def pending_removals_dir() -> str:
     return os.path.join(
         os.path.expanduser("~"), ".config", "post", "pending-removals"
     )
+
+
+# The window and the account helpers both add and clear UIDs. Each change
+# reads the folder's file and writes it back, so it runs under one lock (#605).
+_pending_lock = InterProcessLock(lambda: os.path.join(pending_removals_dir(), ".lock"))
 
 
 def _folder_key(folder_name: str) -> str:
@@ -114,23 +121,25 @@ def note_pending_uids(
     account_uid: str, folder_name: str, message_uids: Iterable[str]
 ) -> set[str]:
     """Add UIDs and return the full pending set for the folder."""
-    current = load_pending_uids(account_uid, folder_name)
-    current.update(_normalize_uids(message_uids))
-    _write_uids(account_uid, folder_name, current)
-    return set(current)
+    with _pending_lock.held():
+        current = load_pending_uids(account_uid, folder_name)
+        current.update(_normalize_uids(message_uids))
+        _write_uids(account_uid, folder_name, current)
+        return set(current)
 
 
 def clear_pending_uids(
     account_uid: str, folder_name: str, message_uids: Iterable[str]
 ) -> set[str]:
     """Remove UIDs and return the remaining pending set for the folder."""
-    current = load_pending_uids(account_uid, folder_name)
-    if not current:
-        return set()
-    for uid in _normalize_uids(message_uids):
-        current.discard(uid)
-    _write_uids(account_uid, folder_name, current)
-    return set(current)
+    with _pending_lock.held():
+        current = load_pending_uids(account_uid, folder_name)
+        if not current:
+            return set()
+        for uid in _normalize_uids(message_uids):
+            current.discard(uid)
+        _write_uids(account_uid, folder_name, current)
+        return set(current)
 
 
 def load_all_pending_removals() -> dict[tuple[str, str], set[str]]:

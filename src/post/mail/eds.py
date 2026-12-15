@@ -152,13 +152,13 @@ from .operation_queue import (
     MAX_OPERATION_ATTEMPTS,
     OperationType,
     QueuedOperation,
-    acquire_flush_lease,
+    claim_queued_operation,
     coalesce_or_enqueue_operation,
     count_queued_operations,
     enqueue_operation,
     list_queued_operations,
-    release_all_flush_leases,
     release_flush_lease,
+    release_flush_leases_for_account,
     remove_queued_operation,
     remove_uids_from_queued_operations,
 )
@@ -2895,10 +2895,12 @@ class MailService:
                 # coalesce/resume can see the durable ops again (#503 Phase 4).
                 # An intentional credential discard already released leases and
                 # must not reopen the gate (#519).
+                # Only the dead helper's account: other helpers may be
+                # flushing right now (#605).
                 if uid in service._session_discard_uids:
-                    release_all_flush_leases()
+                    release_flush_leases_for_account(uid)
                     return
-                release_all_flush_leases()
+                release_flush_leases_for_account(uid)
                 service.set_account_connect_health(uid, "not_responding")
                 service.schedule_operation_queue_flush(uid)
 
@@ -3967,7 +3969,7 @@ class MailService:
                     timeout=30.0,
                     notify_died=False,
                 )
-                release_all_flush_leases()
+                release_flush_leases_for_account(account_uid)
                 self._session_discard_uids.discard(account_uid)
             # Clear UI-side caches even when Camel lives in the helper.
             with self._lock:
@@ -5727,7 +5729,15 @@ class MailService:
             step.stop = not self._network_available
             return
         self._flushing_queue_ids.add(queue_id)
-        acquire_flush_lease(queue_id)
+        # Lease and re-read under the queue lock: the window may have merged
+        # UIDs into this operation since it was listed, and those must run
+        # too, not be removed with it unexecuted (#605).
+        claimed = claim_queued_operation(queue_id, operation.account_uid)
+        if claimed is None:
+            # Undone or flushed elsewhere since it was listed.
+            self._flushing_queue_ids.discard(queue_id)
+            return
+        operation = claimed
         try:
             result = self._execute_queued_operation_unlocked(operation)
         except Exception as exc:
