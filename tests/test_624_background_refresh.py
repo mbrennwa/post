@@ -62,7 +62,7 @@ class RefreshOneTests(unittest.TestCase):
         self.service._folder_tree_cache["acct"] = _tree()
         self.folder = mock.Mock()
         self.service._open_folder_unlocked = mock.Mock(return_value=self.folder)
-        self.service._invalidate_folder_index = mock.Mock()
+        self.service._update_index_after_background_refresh = mock.Mock()
         self.service.account_may_contact_server = mock.Mock(return_value=True)
         patcher = mock.patch("post.mail.eds.account_is_user_offline", return_value=False)
         patcher.start()
@@ -76,7 +76,9 @@ class RefreshOneTests(unittest.TestCase):
         scope.assert_called_once_with(eds._BACKGROUND_REFRESH_TIMEOUT_SECONDS)
         self.folder.refresh_info_sync.assert_called_once()
         self.assertIsNotNone(self.service.folder_refreshed_at("acct", "INBOX"))
-        self.service._invalidate_folder_index.assert_called_once_with("acct", "INBOX")
+        self.service._update_index_after_background_refresh.assert_called_once_with(
+            "acct", "INBOX"
+        )
         # Opened without starting a new connection.
         self.assertFalse(self.service._open_folder_unlocked.call_args.kwargs["allow_online"])
 
@@ -98,6 +100,35 @@ class RefreshOneTests(unittest.TestCase):
         )
         self.service._refresh_one_stale_folder("acct")
         self.assertIsNone(self.service.folder_refreshed_at("acct", "INBOX"))
+
+
+class IndexAfterRefreshTests(unittest.TestCase):
+    """#601 review: keep (and update) the saved list instead of dropping it."""
+
+    def setUp(self) -> None:
+        self.service = MailService(registry=mock.Mock())
+        self.built = eds._FolderMessageIndex(messages=[{"uid": "1"}, {"uid": "2"}], unread=1, total=2)
+        self.service._build_folder_index_unlocked = mock.Mock(return_value=self.built)
+
+    def test_folder_with_a_list_is_rebuilt_and_saved(self) -> None:
+        self.service._folder_indexes[("acct", "Sent")] = eds._FolderMessageIndex(
+            messages=[{"uid": "1"}], unread=0, total=1
+        )
+        with mock.patch("post.mail.eds.folder_index_cache.load", return_value=None), \
+                mock.patch("post.mail.eds.folder_index_cache.save") as save, \
+                mock.patch("post.mail.eds.folder_index_cache.invalidate") as invalidate:
+            self.service._update_index_after_background_refresh("acct", "Sent")
+        self.service._build_folder_index_unlocked.assert_called_once_with("acct", "Sent", sync=False)
+        self.assertEqual(len(self.service._folder_indexes[("acct", "Sent")].messages), 2)
+        save.assert_called_once()
+        invalidate.assert_not_called()
+
+    def test_folder_without_a_list_is_left_alone(self) -> None:
+        with mock.patch("post.mail.eds.folder_index_cache.load", return_value=None), \
+                mock.patch("post.mail.eds.folder_index_cache.save") as save:
+            self.service._update_index_after_background_refresh("acct", "Sent")
+        self.service._build_folder_index_unlocked.assert_not_called()
+        save.assert_not_called()
 
 
 class SchedulingTests(unittest.TestCase):
