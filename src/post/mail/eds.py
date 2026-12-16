@@ -350,6 +350,8 @@ _FOLDER_STATS_TIMEOUT_SECONDS = 15
 # (#622).
 # Refresh one folder that is not open every so often, so list, search and
 # counts do not fall behind the server (#624). The open folder is polled.
+# A folder whose offline download hit the helper limit waits this long (#623).
+_DOWNSYNC_COOLDOWN_SECONDS = 3600.0
 _BACKGROUND_REFRESH_INTERVAL_SECONDS = 120.0
 _BACKGROUND_REFRESH_TIMEOUT_SECONDS = 30
 _SENT_REFRESH_DELAYS_SECONDS = (10.0, 60.0)
@@ -1226,6 +1228,11 @@ class MailService:
         default_factory=CamelRuntimePool, init=False, repr=False
     )
     # When set (Camel helper process), only this account may be listed/opened (#451).
+    # Folders whose last offline download hit the helper limit, with the
+    # monotonic time they may be tried again (#623).
+    _downsync_cooldown_until: dict[tuple[str, str], float] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _helper_bound_account_uid: str | None = field(
         default=None, init=False, repr=False
     )
@@ -1489,6 +1496,13 @@ class MailService:
         return account_uid in self._offline_body_sync_held_accounts
 
     def schedule_offline_body_sync(self, account_uid: str | None = None) -> None:
+        if self._helper_bound_account_uid is not None:
+            # In an account helper: the window drives offline body sync, one
+            # folder per helper call with a hard limit (the helper is killed if
+            # Camel ignores the cancel). A second coordinator here ran the same
+            # downloads with no limit, so an ignored cancel blocked every later
+            # call until a 120 s timeout killed the helper (#623).
+            return
         if account_uid is not None:
             if account_uid in self._offline_body_sync_held_accounts:
                 return
@@ -1644,6 +1658,13 @@ class MailService:
     ) -> dict[str, Any]:
         """Downsync one folder's bodies (30s bound). JSON-safe for helpers (#451)."""
         if camel_helpers_enabled():
+            key = (account_uid, folder_name)
+            resume_at = self._downsync_cooldown_until.get(key)
+            if resume_at is not None and time.monotonic() < resume_at:
+                # Its last download ignored the cancel and cost the helper;
+                # leave it for a while instead of killing the helper each round
+                # (#623). Opening a message still fetches it.
+                return {"status": "skipped"}
             try:
                 result = self._camel_helper_call(
                     "offline_downsync_folder",
@@ -1660,6 +1681,9 @@ class MailService:
                     OFFLINE_DOWNSYNC_TIMEOUT_SECONDS + 15.0,
                     account_uid[:8],
                     folder_name,
+                )
+                self._downsync_cooldown_until[key] = (
+                    time.monotonic() + _DOWNSYNC_COOLDOWN_SECONDS
                 )
                 raise
             return result if isinstance(result, dict) else {"status": "failed"}
