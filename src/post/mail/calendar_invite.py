@@ -244,7 +244,9 @@ _TEAMS_PROP_KEYS = (
 _RECURRENCE_PROPS = frozenset({"RRULE", "RDATE", "EXDATE"})
 
 # iTIP methods that are not "add this event" (RSVP / cancel / counter-propose).
-_NON_ADDABLE_ICS_METHODS = frozenset({"REPLY", "CANCEL", "COUNTER"})
+# Replies and counter-proposals are not meetings to add. A cancellation is
+# kept: it can remove the meeting from a calendar (#586).
+_NON_ADDABLE_ICS_METHODS = frozenset({"REPLY", "COUNTER"})
 
 # Parameter values may be double-quoted and then may contain ":" and ";"
 # (``TZID="(UTC+01:00) Amsterdam"``), so the parameter part is not just ``[^:]*``.
@@ -663,7 +665,24 @@ def _viewer_tzinfo() -> tzinfo:
             return ZoneInfo(name)
         except (ZoneInfoNotFoundError, KeyError, ValueError):
             pass
-    return datetime.now().astimezone().tzinfo or timezone.utc
+    # Not ``datetime.now().astimezone().tzinfo``: that is today's fixed offset,
+    # so in winter a summer meeting showed an hour early as "CET" (#586).
+    return _system_zone() or datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def _system_zone() -> tzinfo | None:
+    """The system's own zone, with its daylight-saving rules."""
+    try:
+        target = os.path.realpath("/etc/localtime")
+        marker = "/zoneinfo/"
+        if marker in target:
+            zone = _iana_zone(target.split(marker, 1)[1])
+            if zone is not None:
+                return zone
+        with open("/etc/localtime", "rb") as handle:
+            return ZoneInfo.from_file(handle, key="localtime")
+    except (OSError, ValueError):
+        return None
 
 
 def viewer_tzinfo() -> tzinfo:
@@ -990,6 +1009,28 @@ def parse_ics_invite(ics_text: str) -> dict[str, Any] | None:
     if method_match:
         method = method_match.group(1).strip()
 
+    # Identity and version, so an update or cancellation finds the event it
+    # belongs to and an older invite does not overwrite a newer one (#586).
+    event_uid = _unescape_ics_text(props["UID"][1]).strip() if "UID" in props else ""
+    sequence = 0
+    if "SEQUENCE" in props:
+        try:
+            sequence = max(0, int(props["SEQUENCE"][1].strip()))
+        except ValueError:
+            sequence = 0
+    dtstamp_iso = None
+    if "DTSTAMP" in props:
+        dtstamp_iso = _datetime_to_iso(
+            _parse_ics_datetime(props["DTSTAMP"][1], props["DTSTAMP"][0], vtimezones)
+        )
+    recurrence_id = None
+    if "RECURRENCE-ID" in props:
+        recurrence_id = _datetime_to_iso(
+            _parse_ics_datetime(
+                props["RECURRENCE-ID"][1], props["RECURRENCE-ID"][0], vtimezones
+            )
+        )
+
     if not (summary or start or meeting_url or location):
         return None
 
@@ -1025,8 +1066,17 @@ def parse_ics_invite(ics_text: str) -> dict[str, Any] | None:
         "description": description or None,
         "meeting_url": meeting_url or None,
         "method": method or None,
+        "uid": event_uid or None,
+        "sequence": sequence,
+        "dtstamp": dtstamp_iso,
+        "recurrence_id": recurrence_id,
         "source": "ics",
     }
+
+
+def is_cancellation(invite: dict[str, Any] | None) -> bool:
+    """True when the invite cancels a meeting (METHOD:CANCEL, #586)."""
+    return bool(invite) and str(invite.get("method") or "").strip().upper() == "CANCEL"
 
 
 def _is_web_url(url: str) -> bool:
@@ -1284,6 +1334,12 @@ def invite_join_url(invite: dict[str, Any]) -> str | None:
     return None
 
 
+def calendar_action_label(invite: dict[str, Any] | None, *, ellipsis: bool = True) -> str:
+    """Button / menu label for an invite: add it, or remove a cancelled one."""
+    label = "Remove from Calendar" if is_cancellation(invite) else "Add to Calendar"
+    return f"{label}…" if ellipsis else label
+
+
 def _ics_method(ics_text: str | None) -> str:
     """Return the ICS METHOD value, uppercased, or empty when absent."""
     if not ics_text:
@@ -1342,7 +1398,8 @@ def merge_invite_details(
 
     Never invents start/end times when only a meeting link is present.
     Ignores quoted reply history for meeting links unless the subject is a
-    forward. ICS ``REPLY`` / ``CANCEL`` / ``COUNTER`` are not addable invites.
+    forward. ICS ``REPLY`` / ``COUNTER`` are not invites; a ``CANCEL`` is
+    kept (``method`` "CANCEL") so the meeting can be removed (#586).
     """
     if _ics_method(ics_text) in _NON_ADDABLE_ICS_METHODS:
         return None

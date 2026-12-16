@@ -563,7 +563,7 @@ class ReaderWindow(Adw.ApplicationWindow):
             self,
             invite,
             account_uid=self._account.uid,
-            on_success=lambda label: show_toast(self, f"Added to {label}"),
+            on_success=lambda message: show_toast(self, message),
             on_error=lambda message: show_error_toast(self, message),
             run_async=lambda worker: self._mail.submit_interactive(
                 "add_to_calendar", worker

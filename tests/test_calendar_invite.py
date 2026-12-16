@@ -24,6 +24,7 @@ from post.mail.calendar_invite import (
     invite_join_url,
     invite_link_label,
     is_calendar_mime,
+    is_cancellation,
     is_join_url,
     looks_like_calendar_attachment,
     markup_safe_notes,
@@ -542,16 +543,27 @@ END:VCALENDAR
             )
         )
 
-    def test_ics_cancel_method_is_not_an_invite(self) -> None:
+    def test_ics_cancel_method_is_kept_as_a_cancellation(self) -> None:
+        """#586: a cancellation can remove the meeting from a calendar."""
         ics = """BEGIN:VCALENDAR
 METHOD:CANCEL
 BEGIN:VEVENT
+UID:meeting-1@example.org
+SEQUENCE:2
+DTSTAMP:20260720T090000Z
+RECURRENCE-ID:20260730T140000Z
 SUMMARY:Project sync
 DTSTART:20260730T140000Z
 END:VEVENT
 END:VCALENDAR
 """
-        self.assertIsNone(merge_invite_details(subject="Canceled: Project sync", ics_text=ics))
+        invite = merge_invite_details(subject="Canceled: Project sync", ics_text=ics)
+        self.assertIsNotNone(invite)
+        self.assertTrue(is_cancellation(invite))
+        self.assertEqual(invite["uid"], "meeting-1@example.org")
+        self.assertEqual(invite["sequence"], 2)
+        self.assertEqual(invite["dtstamp"], "2026-07-20T09:00:00+00:00")
+        self.assertEqual(invite["recurrence_id"], "2026-07-30T14:00:00+00:00")
 
     def test_ics_counter_method_is_not_an_invite(self) -> None:
         ics = """BEGIN:VCALENDAR
