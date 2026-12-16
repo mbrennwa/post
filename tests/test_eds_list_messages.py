@@ -31,6 +31,8 @@ class ListMessagesPageDispatchTests(unittest.TestCase):
             "acct-1",
             ["acct-1", "INBOX"],
             {"offset": 10, "limit": 25, "sync": True},
+            # A refreshing page load gets the longer helper limit (#622).
+            timeout=210.0,
         )
         self.assertEqual(result, ([{"uid": "1"}], 1, 1, False))
 
