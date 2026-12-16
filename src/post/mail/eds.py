@@ -170,6 +170,7 @@ from .network_errors import (
     is_network_unavailable_error,
     is_queueable_network_error,
     is_sign_in_required_error,
+    is_timeout_error,
     log_mail_error,
 )
 from .send_queue import (
@@ -352,6 +353,11 @@ _FOLDER_STATS_TIMEOUT_SECONDS = 15
 # counts do not fall behind the server (#624). The open folder is polled.
 # A folder whose offline download hit the helper limit waits this long (#623).
 _DOWNSYNC_COOLDOWN_SECONDS = 3600.0
+# A server refresh while loading a folder stops after this long and the folder
+# is shown from the local summary (#622). The helper call that runs it gets a
+# longer limit, so the refresh ends on its own instead of the helper being killed.
+_SERVER_REFRESH_LIMIT_SECONDS = 150.0
+_SERVER_REFRESH_CALL_TIMEOUT_SECONDS = 210.0
 _BACKGROUND_REFRESH_INTERVAL_SECONDS = 120.0
 _BACKGROUND_REFRESH_TIMEOUT_SECONDS = 30
 _SENT_REFRESH_DELAYS_SECONDS = (10.0, 60.0)
@@ -594,6 +600,9 @@ class _FolderMessageIndex:
     # True only when the folder is known to hold no messages. An empty list on
     # its own may be a failed open or a summary that has not loaded yet.
     confirmed_empty: bool = False
+    # False when a server refresh was asked for but did not finish, so the
+    # index holds only the local summary (#622).
+    refreshed: bool = True
 
 
 def _heavy_progress_from_helper(raw: Any) -> "HeavyFolderIndexProgress":
@@ -8192,6 +8201,7 @@ class MailService:
                 account_uid,
                 [account_uid, folder_name],
                 {"offset": offset, "limit": limit, "sync": sync},
+                timeout=_SERVER_REFRESH_CALL_TIMEOUT_SECONDS if sync else 120.0,
             )
             if isinstance(result, (list, tuple)) and len(result) == 4:
                 messages, unread, total, has_more = result
@@ -8257,8 +8267,9 @@ class MailService:
                 folder_name,
                 sync=sync and not heavy,
             )
+            refreshed = index.refreshed
             index = self._store_folder_index(account_uid, folder_name, index)
-            source = "server" if sync and not heavy else "local"
+            source = "server" if sync and not heavy and refreshed else "local"
         messages = exclude_moved_provisional_messages(list(index.messages))
         messages = self._filter_pending_local_removals(
             account_uid, folder_name, messages
@@ -8380,6 +8391,11 @@ class MailService:
                     wait_timeout=(
                         _LOCAL_LIST_WAIT_SECONDS if local_only else None
                     ),
+                    # A server refresh stops by itself after
+                    # _SERVER_REFRESH_LIMIT_SECONDS; do not kill it first (#622).
+                    timeout=(
+                        _SERVER_REFRESH_CALL_TIMEOUT_SECONDS if sync else 120.0
+                    ),
                 )
             except CamelHelperBusy:
                 # Whatever holds the helper may be cancellable background work
@@ -8406,6 +8422,9 @@ class MailService:
                         account_uid,
                         [account_uid, folder_name],
                         kwargs,
+                        timeout=(
+                            _SERVER_REFRESH_CALL_TIMEOUT_SECONDS if sync else 120.0
+                        ),
                     )
             if isinstance(result, (list, tuple)) and len(result) == 4:
                 messages, unread, total, source = result
@@ -11128,6 +11147,19 @@ class MailService:
             if sync:
                 cancellable = Gio.Cancellable()
                 self._register_folder_refresh_cancellable(cancellable)
+                # A server refresh may run long (a first Microsoft 365 sync of a
+                # few thousand messages takes several ~90 s passes). Stop it here,
+                # well inside the helper call limit: a killed helper loses the
+                # pass, so the folder never caught up (#622).
+                deadline_hit = threading.Event()
+
+                def _deadline() -> None:
+                    deadline_hit.set()
+                    cancellable.cancel()
+
+                deadline = threading.Timer(_SERVER_REFRESH_LIMIT_SECONDS, _deadline)
+                deadline.daemon = True
+                deadline.start()
                 try:
                     if cancellable.is_cancelled():
                         raise GLib.Error.new_literal(
@@ -11140,11 +11172,24 @@ class MailService:
                     refresh_ok = True
                     self._note_folder_refreshed(account_uid, folder_name)
                 except GLib.Error as refresh_exc:
-                    if refresh_exc.matches(
+                    cancelled = refresh_exc.matches(
                         Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED
+                    )
+                    if (cancelled and deadline_hit.is_set()) or (
+                        not cancelled and is_timeout_error(refresh_exc)
                     ):
+                        # Show what the local summary has; the next refresh
+                        # (open-folder poll, background refresh) goes on (#622).
+                        log.warning(
+                            "refresh_info of %s/%s did not finish (%s); "
+                            "using the local Camel summary",
+                            account_uid,
+                            folder_name,
+                            "time limit" if cancelled else refresh_exc.message,
+                        )
+                    elif cancelled:
                         raise
-                    if is_sign_in_required_error(refresh_exc):
+                    elif is_sign_in_required_error(refresh_exc):
                         self.set_account_connect_health(
                             account_uid, "needs_sign_in"
                         )
@@ -11157,6 +11202,7 @@ class MailService:
                     else:
                         raise
                 finally:
+                    deadline.cancel()
                     self._unregister_folder_refresh_cancellable(cancellable)
             unread = folder_get_unread_count(folder)
             total = folder.get_message_count()
@@ -11177,6 +11223,7 @@ class MailService:
                     unread=unread,
                     total=total,
                     confirmed_empty=refresh_ok and total == 0,
+                    refreshed=refresh_ok or not sync,
                 )
 
             messages: list[dict] = []
@@ -11201,6 +11248,7 @@ class MailService:
                 messages=sort_messages_newest_first(messages),
                 unread=unread,
                 total=total,
+                refreshed=refresh_ok or not sync,
             )
         except GLib.Error as exc:
             if exc.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
