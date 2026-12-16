@@ -6226,14 +6226,24 @@ class MailService:
         refresh (preemptible scope), so reading and searching are not slowed.
         """
 
+        queued = threading.Event()
+
+        def run_one() -> None:
+            queued.clear()
+            self._refresh_one_stale_folder(account_uid)
+
         def loop() -> None:
             while True:
                 time.sleep(_BACKGROUND_REFRESH_INTERVAL_SECONDS)
+                if queued.is_set():
+                    # The last one has not run yet (the mail thread was busy);
+                    # do not stack them up.
+                    continue
                 try:
-                    get_mail_io_thread().submit_background(
-                        self._refresh_one_stale_folder, account_uid
-                    )
+                    queued.set()
+                    get_mail_io_thread().submit_background(run_one)
                 except Exception:
+                    queued.clear()
                     log.debug("Could not queue a background refresh", exc_info=True)
 
         threading.Thread(

@@ -101,16 +101,22 @@ class RefreshOneTests(unittest.TestCase):
 
 
 class SchedulingTests(unittest.TestCase):
-    def test_loop_queues_background_jobs(self) -> None:
+    def _run_loop(self, ticks: int, *, run_jobs: bool):
         service = MailService(registry=mock.Mock())
+        service._refresh_one_stale_folder = mock.Mock()
         io_thread = mock.Mock()
         sleeps: list[float] = []
 
         def fake_sleep(seconds: float) -> None:
             sleeps.append(seconds)
-            if len(sleeps) > 2:
+            if len(sleeps) > ticks:
                 raise SystemExit  # end the loop thread
+            if run_jobs:
+                for call in io_thread.submit_background.call_args_list[len(ran):]:
+                    call.args[0]()
+                    ran.append(call)
 
+        ran: list = []
         started: list = []
         with mock.patch("post.mail.eds.get_mail_io_thread", return_value=io_thread), \
                 mock.patch("post.mail.eds.time.sleep", side_effect=fake_sleep), \
@@ -119,11 +125,17 @@ class SchedulingTests(unittest.TestCase):
             service.start_background_folder_refresh("acct")
             with self.assertRaises(SystemExit):
                 started[0]()
+        return service, io_thread, sleeps
+
+    def test_loop_queues_background_jobs(self) -> None:
+        service, io_thread, sleeps = self._run_loop(3, run_jobs=True)
         self.assertEqual(sleeps[0], eds._BACKGROUND_REFRESH_INTERVAL_SECONDS)
-        self.assertEqual(io_thread.submit_background.call_count, 2)
-        io_thread.submit_background.assert_called_with(
-            service._refresh_one_stale_folder, "acct"
-        )
+        self.assertEqual(io_thread.submit_background.call_count, 3)
+        service._refresh_one_stale_folder.assert_called_with("acct")
+
+    def test_jobs_do_not_stack_while_the_mail_thread_is_busy(self) -> None:
+        _service, io_thread, _sleeps = self._run_loop(5, run_jobs=False)
+        self.assertEqual(io_thread.submit_background.call_count, 1)
 
 
 if __name__ == "__main__":
