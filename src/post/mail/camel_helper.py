@@ -463,6 +463,11 @@ def main(argv: list[str] | None = None) -> int:
         ).start()
     except Exception:
         log.debug("could not run the default main context", exc_info=True)
+    # Keep folders that are not open current, one at a time (#624).
+    try:
+        mail.start_background_folder_refresh(account_uid)
+    except Exception:
+        log.debug("could not start the background folder refresh", exc_info=True)
     # Passwords are asked for in the window, which can show a dialog (#610).
     prompter = PasswordPrompter(lambda event: write_message(stdout, event))
     try:
