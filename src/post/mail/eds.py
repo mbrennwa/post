@@ -232,6 +232,7 @@ from .folders import (
     folder_name_from_uri,
     folder_roles_from_setup,
     guess_inbox_name,
+    is_post_local_folder,
     is_post_outbox_folder,
     is_sent_folder_name,
     is_virtual_folder,
@@ -263,7 +264,11 @@ from .fetch_policy import (
     format_size,
     MESSAGE_READ_MAX_SECONDS,
 )
-from .offline_settings import apply_offline_settings_to_store, apply_offline_sync_to_folder
+from .offline_settings import (
+    account_is_user_offline,
+    apply_offline_settings_to_store,
+    apply_offline_sync_to_folder,
+)
 from .offline_sync import (
     OfflineBodySyncCoordinator,
     OfflineSyncProgress,
@@ -343,6 +348,10 @@ _FOLDER_STATS_TIMEOUT_SECONDS = 15
 # A send whose copy the server files in Sent leaves the local Sent summary
 # behind. Refresh it twice: the server may take a few seconds to file the copy
 # (#622).
+# Refresh one folder that is not open every so often, so list, search and
+# counts do not fall behind the server (#624). The open folder is polled.
+_BACKGROUND_REFRESH_INTERVAL_SECONDS = 120.0
+_BACKGROUND_REFRESH_TIMEOUT_SECONDS = 30
 _SENT_REFRESH_DELAYS_SECONDS = (10.0, 60.0)
 _SENT_REFRESH_TIMEOUT_SECONDS = 30
 # Refreshes of one folder closer together than this are folded into one.
@@ -6174,6 +6183,90 @@ class MailService:
         if sent_info is None:
             sent_info = find_sent_folder(self._list_folders_unlocked(account_uid))
         return sent_info["full_name"] if sent_info is not None else None
+
+    def start_background_folder_refresh(self, account_uid: str) -> None:
+        """Keep folders that are not open current, one at a time (#624).
+
+        Runs in the account helper. Every interval it queues one background
+        job that refreshes the least recently refreshed folder. Background
+        jobs wait for interactive ones, and foreground work cancels a running
+        refresh (preemptible scope), so reading and searching are not slowed.
+        """
+
+        def loop() -> None:
+            while True:
+                time.sleep(_BACKGROUND_REFRESH_INTERVAL_SECONDS)
+                try:
+                    get_mail_io_thread().submit_background(
+                        self._refresh_one_stale_folder, account_uid
+                    )
+                except Exception:
+                    log.debug("Could not queue a background refresh", exc_info=True)
+
+        threading.Thread(
+            target=loop, name="background-folder-refresh", daemon=True
+        ).start()
+
+    def _stale_folder_to_refresh(self, account_uid: str) -> str | None:
+        """The folder to refresh next, or None (#624).
+
+        Real folders only, not Archive/Trash/Junk (they have their own
+        indexer, #208). Never refreshed first, then the oldest refresh. A
+        folder refreshed within the interval is left alone; that covers the
+        open folder, which the window polls.
+        """
+        with self._lock:
+            tree = list(self._folder_tree_cache.get(account_uid) or [])
+        now = time.time()
+        candidates: list[tuple[float, int, str]] = []
+        for position, folder in enumerate(tree):
+            name = folder.get("full_name")
+            if not isinstance(name, str) or not name:
+                continue
+            if is_post_local_folder(name) or not folder_can_contain_messages(folder):
+                continue
+            if is_heavy_folder_name(name, account_uid):
+                continue
+            last = self._folder_refreshed_at.get((account_uid, name))
+            if last is not None and now - last < _BACKGROUND_REFRESH_INTERVAL_SECONDS:
+                continue
+            candidates.append((last or 0.0, position, name))
+        if not candidates:
+            return None
+        return min(candidates)[2]
+
+    def _refresh_one_stale_folder(self, account_uid: str) -> None:
+        """Refresh one folder that is not open, as preemptible background work."""
+        try:
+            if account_is_user_offline(account_uid):
+                return
+            if not self.account_may_contact_server(account_uid):
+                return
+            folder_name = self._stale_folder_to_refresh(account_uid)
+            if folder_name is None:
+                return
+            folder = self._open_folder_unlocked(
+                account_uid, folder_name, allow_online=False
+            )
+            if folder is None:
+                return
+            with self._best_effort_scope(
+                _BACKGROUND_REFRESH_TIMEOUT_SECONDS
+            ) as cancellable:
+                folder.refresh_info_sync(cancellable)
+            self._note_folder_refreshed(account_uid, folder_name)
+            self._invalidate_folder_index(account_uid, folder_name)
+            log.debug("Background refresh of %s/%s done", account_uid, folder_name)
+        except GLib.Error as exc:
+            log.info(
+                "Background folder refresh did not finish for %s: %s",
+                account_uid,
+                exc.message,
+            )
+        except Exception:
+            log.info(
+                "Background folder refresh failed for %s", account_uid, exc_info=True
+            )
 
     def _schedule_sent_refresh_after_send(self, account_uid: str) -> None:
         """Refresh the server's Sent folder soon after a send it filed itself.
