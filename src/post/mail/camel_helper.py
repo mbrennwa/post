@@ -447,6 +447,22 @@ def main(argv: list[str] | None = None) -> int:
         set_helper_event_sink(lambda event: write_message(stdout, event))
     except Exception:
         log.debug("could not install helper event sink", exc_info=True)
+    # Camel schedules IMAP IDLE with a timer on the global default main
+    # context. The window's GTK loop runs it; here nothing did, so IDLE never
+    # started and new mail reached Post only through polls (#659).
+    try:
+        import gi
+
+        gi.require_version("GLib", "2.0")
+        from gi.repository import GLib
+
+        threading.Thread(
+            target=GLib.MainLoop().run,
+            name="camel-helper-default-context",
+            daemon=True,
+        ).start()
+    except Exception:
+        log.debug("could not run the default main context", exc_info=True)
     # Passwords are asked for in the window, which can show a dialog (#610).
     prompter = PasswordPrompter(lambda event: write_message(stdout, event))
     try:

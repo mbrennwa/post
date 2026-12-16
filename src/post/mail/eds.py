@@ -832,6 +832,9 @@ _OAUTH_SERVICE_MECHANISMS = frozenset({"XOAUTH2", "Microsoft365"})
 
 AuthOutcomeCallback = Callable[[str, bool], None]
 
+# Filter types Camel asks for when new mail arrives (camel-folder.c).
+_CAMEL_INBOX_FILTER_TYPES = frozenset({"incoming", "junktest"})
+
 
 class MailSession(Camel.Session):
     """Camel session: OAuth via ESource, password auth for IMAP/SMTP."""
@@ -859,7 +862,15 @@ class MailSession(Camel.Session):
         self._on_auth_outcome = callback
 
     def do_get_filter_driver(self, type, for_folder=None):
-        """Required when Camel parses MIME (e.g. reading messages)."""
+        """Camel needs this method (a missing one crashed message reads).
+
+        Post has no mail filters, so Camel's inbox filtering (``incoming``,
+        ``junktest``) gets no driver. With one, Camel froze the folder for a
+        filtering job that never finished in an account helper, and the
+        Inbox reported no further changes (#659).
+        """
+        if type in _CAMEL_INBOX_FILTER_TYPES:
+            return None
         return Camel.FilterDriver.new(self)
 
     def _credential_source(self, service) -> EDataServer.Source | None:
@@ -1146,6 +1157,10 @@ class MailService:
         default_factory=threading.Lock, init=False, repr=False
     )
     # UIDs removed locally while waiting for helper/server flush (#462).
+    # Unlisted summary UIDs a local re-read last rebuilt the index for (#659).
+    _summary_uids_rebuilt_for: dict[tuple[str, str], set[str]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _pending_local_removals: dict[tuple[str, str], set[str]] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -8105,6 +8120,17 @@ class MailService:
         """
         heavy = is_heavy_folder_name(folder_name)
         stored = self._folder_indexes.get((account_uid, folder_name))
+        if (
+            stored is not None
+            and stored.messages
+            and not heavy
+            and not sync
+            and self._local_summary_has_new_uids(account_uid, folder_name, stored)
+        ):
+            # Camel's local summary got new messages without a refresh (IMAP
+            # IDLE push in the account helper, #659): rebuild the index from
+            # that summary, without asking the server.
+            stored = None
         if stored is not None and stored.messages and (heavy or not sync):
             index = stored
             source: FolderIndexSource = "memory"
@@ -10836,6 +10862,36 @@ class MailService:
             with self._open_folders_lock:
                 self._open_folders[(account_uid, folder_name)] = (store, folder)
         return folder
+
+    def _local_summary_has_new_uids(
+        self, account_uid: str, folder_name: str, index: _FolderMessageIndex
+    ) -> bool:
+        """True when an already open IMAP folder's summary holds unlisted UIDs.
+
+        Only folders this process has open: no folder is opened and the server
+        is not asked. IMAP UIDs are stable, so a UID the index lacks is new.
+        """
+        backend = str(self._backend_for_account(account_uid) or "").lower()
+        if backend not in {"imap", "imapx"}:
+            return False
+        folder = self._registered_open_folder(account_uid, folder_name)
+        if folder is None:
+            return False
+        try:
+            summary_uids = {str(uid) for uid in folder_get_uids(folder) if uid}
+        except Exception:
+            log.debug("Could not read the local summary of %s", folder_name, exc_info=True)
+            return False
+        listed = {str(m.get("uid") or "") for m in index.messages}
+        pending = self._pending_local_removals.get((account_uid, folder_name), set())
+        unlisted = summary_uids - listed - set(pending)
+        # A UID the index builder skips (no or bad message info) would look
+        # new on every re-read; rebuild once per new set, not every 5 s.
+        key = (account_uid, folder_name)
+        if not unlisted or unlisted <= self._summary_uids_rebuilt_for.get(key, set()):
+            return False
+        self._summary_uids_rebuilt_for[key] = unlisted
+        return True
 
     def _registered_open_folder(
         self, account_uid: str, folder_name: str
