@@ -1,7 +1,12 @@
 # Copyright (C) 2026 mbrennwa
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Dialog to pick an EDS calendar and confirm invite details before writing."""
+"""Dialog to pick an EDS calendar and confirm invite details before writing.
+
+When the calendar already has the meeting, a second step shows what the
+invite changes (or offers to remove a cancelled meeting) before anything is
+written (#586).
+"""
 
 from __future__ import annotations
 
@@ -17,12 +22,22 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, GLib, Gtk
 
-from post.mail.calendar_invite import to_utc_iso, viewer_tzinfo
+from post.mail.calendar_invite import is_cancellation, to_utc_iso, viewer_tzinfo
+from post.mail.calendar_update import (
+    OLDER,
+    REMOVE,
+    UP_TO_DATE,
+    FieldChange,
+    UpdatePlan,
+    describe_event,
+)
 from post.mail.calendar_write import (
     CalendarTarget,
-    add_invite_to_calendar,
+    PreparedInvite,
+    apply_prepared,
     ecal_available,
     list_writable_calendars,
+    prepare_invite,
 )
 from post.preferences import get_account_last_calendar, set_account_last_calendar
 
@@ -36,6 +51,46 @@ def default_calendar_index(
             if target.uid == remembered_uid:
                 return index
     return 0
+
+
+# What the second step does, from the invite and what the calendar holds.
+NEXT_CREATE = "create"  # not in the calendar: add it
+NEXT_NOT_FOUND = "not_found"  # a cancellation for a meeting not in the calendar
+NEXT_UP_TO_DATE = "up_to_date"
+NEXT_OLDER = "older"  # the calendar has a newer version: offer a copy only
+NEXT_OLDER_CANCEL = "older_cancel"  # cancellation older than the calendar's version
+NEXT_REVIEW = "review"  # show the changes: Update / Add as New Event / Cancel
+NEXT_CONFIRM_REMOVE = "confirm_remove"
+
+
+def next_step(invite: dict[str, Any], plan: UpdatePlan | None) -> str:
+    cancel = is_cancellation(invite)
+    if plan is None:
+        return NEXT_NOT_FOUND if cancel else NEXT_CREATE
+    if plan.status == OLDER:
+        return NEXT_OLDER_CANCEL if cancel else NEXT_OLDER
+    if plan.status == REMOVE:
+        return NEXT_CONFIRM_REMOVE
+    if plan.status == UP_TO_DATE:
+        return NEXT_UP_TO_DATE
+    return NEXT_REVIEW
+
+
+def _one_line(text: str, limit: int = 160) -> str:
+    flat = " ".join((text or "").split())
+    return flat if len(flat) <= limit else flat[: limit - 1].rstrip() + "…"
+
+
+def change_lines(change: FieldChange) -> tuple[str, str]:
+    """(check box label, detail line) for one change in the review step."""
+    current = _one_line(change.current) or "(none)"
+    new = _one_line(change.new) or "(none)"
+    if change.conflict:
+        return (
+            f"{change.label}: use the invite's version",
+            f"Your version: {current}\nThe invite now says: {new}",
+        )
+    return f"{change.label}", f"{current} → {new}"
 
 
 def _parse_iso_datetime(value: str | None) -> datetime | None:
@@ -120,7 +175,8 @@ class AddToCalendarDialog:
                 self._on_error("No writable calendars found.")
             return False
 
-        needs_time = not self._invite.get("start")
+        cancel = is_cancellation(self._invite)
+        needs_time = not self._invite.get("start") and not cancel
         body_lines = [
             self._invite.get("title") or "Meeting",
         ]
@@ -131,11 +187,15 @@ class AddToCalendarDialog:
                 "This invite has no start time. Enter when it happens, "
                 "then choose a calendar."
             )
+        elif cancel:
+            body_lines.append(
+                "The organizer cancelled this meeting. Choose the calendar that has it."
+            )
         else:
             body_lines.append("Choose which calendar should receive this event.")
 
         dialog = Adw.AlertDialog(
-            heading="Add to Calendar",
+            heading="Remove from Calendar" if cancel else "Add to Calendar",
             body="\n".join(body_lines),
             close_response="cancel",
         )
@@ -144,7 +204,9 @@ class AddToCalendarDialog:
         return False
 
     def _build_dialog_body(self, dialog: Adw.AlertDialog, needs_time: bool) -> None:
-        dialog.add_response("add", "Add")
+        dialog.add_response(
+            "add", "Continue" if is_cancellation(self._invite) else "Add"
+        )
         dialog.set_response_appearance("add", Adw.ResponseAppearance.SUGGESTED)
         dialog.set_default_response("add")
 
@@ -221,29 +283,196 @@ class AddToCalendarDialog:
                 invite["end"] = to_utc_iso(start_dt + timedelta(hours=1))
 
         def worker() -> None:
+            prepared: PreparedInvite | None = None
             error: Exception | None = None
             try:
-                add_invite_to_calendar(target.uid, invite)
+                prepared = prepare_invite(target.uid, invite)
+            except Exception as exc:
+                error = exc
+            GLib.idle_add(self._on_prepared, target, prepared, error)
+
+        self._run(worker)
+
+    def _run(self, worker: Callable[[], None]) -> None:
+        if self._run_async is not None:
+            self._run_async(worker)
+        else:
+            threading.Thread(target=worker, daemon=True, name="post-calendar").start()
+
+    def _fail(self, message: str) -> None:
+        if self._on_error:
+            self._on_error(message)
+
+    def _succeed(self, target: CalendarTarget, message: str) -> None:
+        if self._account_uid:
+            set_account_last_calendar(self._account_uid, target.uid)
+        if self._on_success:
+            self._on_success(message)
+
+    def _on_prepared(
+        self,
+        target: CalendarTarget,
+        prepared: PreparedInvite | None,
+        error: Exception | None,
+    ) -> bool:
+        if error is not None or prepared is None:
+            self._fail(str(error or "Could not read the calendar"))
+            return False
+        step = next_step(prepared.invite, prepared.plan)
+        name = target.label
+        existing = prepared.existing
+        if step == NEXT_CREATE:
+            self._apply(target, prepared, "create", frozenset(), f"Added to {name}")
+        elif step == NEXT_NOT_FOUND:
+            self._fail(f"This meeting is not in {name}.")
+        elif step == NEXT_UP_TO_DATE:
+            self._succeed(target, f"Already up to date in {name}")
+        elif step == NEXT_OLDER:
+            self._ask(
+                target,
+                prepared,
+                heading="Newer Version in Calendar",
+                body=f"{name} already has a newer version of this meeting.",
+                responses=[("cancel", "Cancel"), ("create", "Add as New Event")],
+            )
+        elif step == NEXT_OLDER_CANCEL:
+            self._ask(
+                target,
+                prepared,
+                heading="Newer Version in Calendar",
+                body=(
+                    f"{name} has a newer version of this meeting than this "
+                    "cancellation, so it stays in the calendar."
+                ),
+                responses=[("cancel", "OK")],
+            )
+        elif step == NEXT_CONFIRM_REMOVE and existing is not None:
+            self._ask(
+                target,
+                prepared,
+                heading="Remove from Calendar?",
+                body=(
+                    f"The organizer cancelled this meeting. Remove it from {name}?\n"
+                    f"{describe_event(existing.event)}"
+                ),
+                responses=[("cancel", "Cancel"), ("remove", "Remove")],
+            )
+        elif existing is not None and prepared.plan is not None:
+            self._review(target, prepared, existing, prepared.plan)
+        return False
+
+    def _review(
+        self,
+        target: CalendarTarget,
+        prepared: PreparedInvite,
+        existing: Any,
+        plan: UpdatePlan,
+    ) -> None:
+        name = target.label
+        if existing.match == "uid":
+            body = f"{name} already has this meeting. The invite changes:"
+        else:
+            body = (
+                f"{name} has an event that looks like this meeting:\n"
+                f"{describe_event(existing.event)}\n"
+                "Update it only if it is the same meeting. The invite changes:"
+            )
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        content.set_margin_top(8)
+        checks: dict[str, Gtk.CheckButton] = {}
+        for change in plan.changes:
+            title, detail = change_lines(change)
+            check = Gtk.CheckButton(label=title)
+            # A field you edited keeps your version unless you tick it.
+            check.set_active(not change.conflict)
+            checks[change.key] = check
+            content.append(check)
+            detail_label = Gtk.Label(label=detail, xalign=0)
+            detail_label.set_wrap(True)
+            detail_label.set_max_width_chars(60)
+            detail_label.set_margin_start(28)
+            detail_label.add_css_class("dim-label")
+            content.append(detail_label)
+
+        def selected() -> frozenset[str]:
+            return frozenset(key for key, check in checks.items() if check.get_active())
+
+        self._ask(
+            target,
+            prepared,
+            heading="Update Event?",
+            body=body,
+            responses=[
+                ("cancel", "Cancel"),
+                ("create", "Add as New Event"),
+                ("update", "Update"),
+            ],
+            extra=content,
+            selected=selected,
+        )
+
+    def _ask(
+        self,
+        target: CalendarTarget,
+        prepared: PreparedInvite,
+        *,
+        heading: str,
+        body: str,
+        responses: list[tuple[str, str]],
+        extra: Gtk.Widget | None = None,
+        selected: Callable[[], frozenset[str]] | None = None,
+    ) -> None:
+        dialog = Adw.AlertDialog(heading=heading, body=body, close_response="cancel")
+        for response_id, label in responses:
+            dialog.add_response(response_id, label)
+        last = responses[-1][0]
+        if last == "remove":
+            dialog.set_response_appearance(last, Adw.ResponseAppearance.DESTRUCTIVE)
+        elif last != "cancel":
+            dialog.set_response_appearance(last, Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response(last)
+        if extra is not None:
+            dialog.set_extra_child(extra)
+        messages = {
+            "create": f"Added to {target.label}",
+            "update": f"Updated in {target.label}",
+            "remove": f"Removed from {target.label}",
+        }
+
+        def on_response(_dialog: Adw.AlertDialog, response: str) -> None:
+            if response not in messages:
+                return
+            chosen = selected() if selected is not None else frozenset()
+            self._apply(target, prepared, response, chosen, messages[response])
+
+        dialog.connect("response", on_response)
+        dialog.present(self._parent)
+
+    def _apply(
+        self,
+        target: CalendarTarget,
+        prepared: PreparedInvite,
+        action: str,
+        selected: frozenset[str],
+        message: str,
+    ) -> None:
+        def worker() -> None:
+            error: Exception | None = None
+            try:
+                apply_prepared(prepared, action, selected)
             except Exception as exc:
                 error = exc
 
             def done() -> bool:
                 if error is not None:
-                    if self._on_error:
-                        self._on_error(str(error))
+                    self._fail(str(error))
                 else:
-                    if self._account_uid:
-                        set_account_last_calendar(self._account_uid, target.uid)
-                    if self._on_success:
-                        self._on_success(target.label)
+                    self._succeed(target, message)
                 return False
 
             GLib.idle_add(done)
 
-        if self._run_async is not None:
-            self._run_async(worker)
-        else:
-            worker()
+        self._run(worker)
 
 
 def _parse_user_datetime(text: str) -> datetime | None:

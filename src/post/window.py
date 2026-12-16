@@ -2819,7 +2819,7 @@ class MainWindow(Adw.ApplicationWindow):
             self,
             invite,
             account_uid=account_uid,
-            on_success=lambda label: show_toast(self, f"Added to {label}"),
+            on_success=lambda message: show_toast(self, message),
             on_error=lambda message: show_error_toast(self, message),
             run_async=lambda worker: self._mail.submit_interactive(
                 "add_to_calendar", worker
@@ -7678,8 +7678,13 @@ class MainWindow(Adw.ApplicationWindow):
                 menu.append("Forward", "win.message-forward")
                 if self._unsubscribe_action_for_list_key(uids[0]) is not None:
                     menu.append("Unsubscribe…", "win.message-unsubscribe")
-                if self._calendar_invite_for_list_key(uids[0]) is not None:
-                    menu.append("Add to Calendar…", "win.message-add-to-calendar")
+                invite = self._calendar_invite_for_list_key(uids[0])
+                if invite is not None:
+                    from post.mail.calendar_invite import calendar_action_label
+
+                    menu.append(
+                        calendar_action_label(invite), "win.message-add-to-calendar"
+                    )
                 location = self._message_location_for_list_key(uids[0])
                 source_is_sent = False
                 if location is not None:

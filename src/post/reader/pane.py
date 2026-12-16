@@ -907,7 +907,12 @@ class MessageReaderPane(Gtk.Box):
         self._invite_link_row.set_visible(False)
 
     def _update_invite_panel(self, msg: dict[str, Any] | None) -> None:
-        from post.mail.calendar_invite import format_invite_when, invite_join_url
+        from post.mail.calendar_invite import (
+            calendar_action_label,
+            format_invite_when,
+            invite_join_url,
+            is_cancellation,
+        )
 
         invite = msg.get("calendar_invite") if msg else None
         if not isinstance(invite, dict):
@@ -915,9 +920,15 @@ class MessageReaderPane(Gtk.Box):
             return
 
         title = invite.get("title") or msg.get("subject") or "Untitled"
-        heading = f"Invite: {title}"
+        cancelled = is_cancellation(invite)
+        heading = f"Cancelled: {title}" if cancelled else f"Invite: {title}"
         self._invite_heading.set_label(heading)
         self._invite_heading.set_tooltip_text(heading)
+        # A cancellation removes the meeting instead of adding it (#586).
+        self._add_to_calendar_btn.set_label(calendar_action_label(invite))
+        self._toolbar_add_calendar_btn.set_tooltip_text(
+            calendar_action_label(invite, ellipsis=False)
+        )
 
         when = format_invite_when(invite)
         if when:
