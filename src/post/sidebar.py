@@ -258,6 +258,10 @@ class MailSidebar:
         *,
         status_trusted: bool = False,
     ) -> None:
+        if unread < 0 and total < 0 and not is_heavy_folder_name(folder_name):
+            # "Unknown" (e.g. a move into a folder with no index, #609) must
+            # not blank the counts the row shows; the next poll updates them.
+            return
         if is_heavy_folder_name(folder_name):
             # Callers may pass Camel summary sizes; never show those as STATUS.
             folder_status_cache.observe(

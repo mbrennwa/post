@@ -62,7 +62,7 @@ class RefreshOneTests(unittest.TestCase):
         self.service._folder_tree_cache["acct"] = _tree()
         self.folder = mock.Mock()
         self.service._open_folder_unlocked = mock.Mock(return_value=self.folder)
-        self.service._invalidate_folder_index = mock.Mock()
+        self.service._update_index_after_background_refresh = mock.Mock()
         self.service.account_may_contact_server = mock.Mock(return_value=True)
         patcher = mock.patch("post.mail.eds.account_is_user_offline", return_value=False)
         patcher.start()
@@ -76,7 +76,9 @@ class RefreshOneTests(unittest.TestCase):
         scope.assert_called_once_with(eds._BACKGROUND_REFRESH_TIMEOUT_SECONDS)
         self.folder.refresh_info_sync.assert_called_once()
         self.assertIsNotNone(self.service.folder_refreshed_at("acct", "INBOX"))
-        self.service._invalidate_folder_index.assert_called_once_with("acct", "INBOX")
+        self.service._update_index_after_background_refresh.assert_called_once_with(
+            "acct", "INBOX"
+        )
         # Opened without starting a new connection.
         self.assertFalse(self.service._open_folder_unlocked.call_args.kwargs["allow_online"])
 
@@ -100,17 +102,52 @@ class RefreshOneTests(unittest.TestCase):
         self.assertIsNone(self.service.folder_refreshed_at("acct", "INBOX"))
 
 
+class IndexAfterRefreshTests(unittest.TestCase):
+    """#601 review: keep (and update) the saved list instead of dropping it."""
+
+    def setUp(self) -> None:
+        self.service = MailService(registry=mock.Mock())
+        self.built = eds._FolderMessageIndex(messages=[{"uid": "1"}, {"uid": "2"}], unread=1, total=2)
+        self.service._build_folder_index_unlocked = mock.Mock(return_value=self.built)
+
+    def test_folder_with_a_list_is_rebuilt_and_saved(self) -> None:
+        self.service._folder_indexes[("acct", "Sent")] = eds._FolderMessageIndex(
+            messages=[{"uid": "1"}], unread=0, total=1
+        )
+        with mock.patch("post.mail.eds.folder_index_cache.load", return_value=None), \
+                mock.patch("post.mail.eds.folder_index_cache.save") as save, \
+                mock.patch("post.mail.eds.folder_index_cache.invalidate") as invalidate:
+            self.service._update_index_after_background_refresh("acct", "Sent")
+        self.service._build_folder_index_unlocked.assert_called_once_with("acct", "Sent", sync=False)
+        self.assertEqual(len(self.service._folder_indexes[("acct", "Sent")].messages), 2)
+        save.assert_called_once()
+        invalidate.assert_not_called()
+
+    def test_folder_without_a_list_is_left_alone(self) -> None:
+        with mock.patch("post.mail.eds.folder_index_cache.load", return_value=None), \
+                mock.patch("post.mail.eds.folder_index_cache.save") as save:
+            self.service._update_index_after_background_refresh("acct", "Sent")
+        self.service._build_folder_index_unlocked.assert_not_called()
+        save.assert_not_called()
+
+
 class SchedulingTests(unittest.TestCase):
-    def test_loop_queues_background_jobs(self) -> None:
+    def _run_loop(self, ticks: int, *, run_jobs: bool):
         service = MailService(registry=mock.Mock())
+        service._refresh_one_stale_folder = mock.Mock()
         io_thread = mock.Mock()
         sleeps: list[float] = []
 
         def fake_sleep(seconds: float) -> None:
             sleeps.append(seconds)
-            if len(sleeps) > 2:
+            if len(sleeps) > ticks:
                 raise SystemExit  # end the loop thread
+            if run_jobs:
+                for call in io_thread.submit_background.call_args_list[len(ran):]:
+                    call.args[0]()
+                    ran.append(call)
 
+        ran: list = []
         started: list = []
         with mock.patch("post.mail.eds.get_mail_io_thread", return_value=io_thread), \
                 mock.patch("post.mail.eds.time.sleep", side_effect=fake_sleep), \
@@ -119,11 +156,17 @@ class SchedulingTests(unittest.TestCase):
             service.start_background_folder_refresh("acct")
             with self.assertRaises(SystemExit):
                 started[0]()
+        return service, io_thread, sleeps
+
+    def test_loop_queues_background_jobs(self) -> None:
+        service, io_thread, sleeps = self._run_loop(3, run_jobs=True)
         self.assertEqual(sleeps[0], eds._BACKGROUND_REFRESH_INTERVAL_SECONDS)
-        self.assertEqual(io_thread.submit_background.call_count, 2)
-        io_thread.submit_background.assert_called_with(
-            service._refresh_one_stale_folder, "acct"
-        )
+        self.assertEqual(io_thread.submit_background.call_count, 3)
+        service._refresh_one_stale_folder.assert_called_with("acct")
+
+    def test_jobs_do_not_stack_while_the_mail_thread_is_busy(self) -> None:
+        _service, io_thread, _sleeps = self._run_loop(5, run_jobs=False)
+        self.assertEqual(io_thread.submit_background.call_count, 1)
 
 
 if __name__ == "__main__":

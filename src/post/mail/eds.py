@@ -6226,14 +6226,24 @@ class MailService:
         refresh (preemptible scope), so reading and searching are not slowed.
         """
 
+        queued = threading.Event()
+
+        def run_one() -> None:
+            queued.clear()
+            self._refresh_one_stale_folder(account_uid)
+
         def loop() -> None:
             while True:
                 time.sleep(_BACKGROUND_REFRESH_INTERVAL_SECONDS)
+                if queued.is_set():
+                    # The last one has not run yet (the mail thread was busy);
+                    # do not stack them up.
+                    continue
                 try:
-                    get_mail_io_thread().submit_background(
-                        self._refresh_one_stale_folder, account_uid
-                    )
+                    queued.set()
+                    get_mail_io_thread().submit_background(run_one)
                 except Exception:
+                    queued.clear()
                     log.debug("Could not queue a background refresh", exc_info=True)
 
         threading.Thread(
@@ -6288,7 +6298,7 @@ class MailService:
             ) as cancellable:
                 folder.refresh_info_sync(cancellable)
             self._note_folder_refreshed(account_uid, folder_name)
-            self._invalidate_folder_index(account_uid, folder_name)
+            self._update_index_after_background_refresh(account_uid, folder_name)
             log.debug("Background refresh of %s/%s done", account_uid, folder_name)
         except GLib.Error as exc:
             log.info(
@@ -6299,6 +6309,31 @@ class MailService:
         except Exception:
             log.info(
                 "Background folder refresh failed for %s", account_uid, exc_info=True
+            )
+
+    def _update_index_after_background_refresh(
+        self, account_uid: str, folder_name: str
+    ) -> None:
+        """Rebuild a refreshed folder's list from its local summary (#601).
+
+        Invalidating instead dropped the saved list on disk every few
+        minutes, which the window falls back to while the helper is busy.
+        Only a folder that already had a list is rebuilt; no server call.
+        """
+        had_index = (account_uid, folder_name) in self._folder_indexes or (
+            folder_index_cache.load(account_uid, folder_name) is not None
+        )
+        if not had_index:
+            return
+        index = self._build_folder_index_unlocked(account_uid, folder_name, sync=False)
+        index = self._store_folder_index(account_uid, folder_name, index)
+        if index.messages:
+            folder_index_cache.save(
+                account_uid,
+                folder_name,
+                index.messages,
+                index.unread,
+                index.total,
             )
 
     def _schedule_sent_refresh_after_send(self, account_uid: str) -> None:
