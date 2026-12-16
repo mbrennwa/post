@@ -20,6 +20,7 @@ from post.calendar_dialog import (
     NEXT_UP_TO_DATE,
     change_lines,
     next_step,
+    removal_text,
 )
 from post.mail import calendar_invite
 from post.mail.calendar_invite import (
@@ -36,6 +37,7 @@ from post.mail.calendar_update import (
     UpdatePlan,
     VEvent,
     apply_update,
+    link_copy,
     occurrence_from_series,
     pick_fallback,
     plan_cancel,
@@ -450,6 +452,57 @@ class CalendarAccessTests(unittest.TestCase):
         self.assertEqual(
             client.removed[0], ("s1@x", "20260817T100000", ECal.ObjModType.THIS)
         )
+
+
+    def test_cancellation_removes_the_meeting_and_its_copies(self) -> None:
+        """Steps 5-6 of the hand check: a copy must not be left behind."""
+        from post.mail.calendar_write import apply_prepared
+
+        client = FakeClient([added(invite(MOVED, seq=1))])
+        prepared = self._prepare(client, invite(FIRST, seq=0))
+        self.assertEqual(prepared.plan.status, OLDER)
+        apply_prepared(prepared, "create")  # the old "Add as New Event"
+        copy = VEvent.from_text(client.created[0])
+        self.assertEqual(copy.text("X-POST-MEETING-UID"), "m1@example.org")
+        client.events.append(copy)
+        unrelated = added(invite(FIRST, uid="other@x", title="Other"))
+        client.events.append(unrelated)
+
+        cancel = invite("DTSTART:20260730T150000Z\n", method="CANCEL", seq=2)
+        prepared = self._prepare(client, cancel)
+        self.assertEqual(prepared.plan.status, REMOVE)
+        self.assertEqual([c.uid for c in prepared.copies], [copy.uid])
+        self.assertIn("Also removes a copy", removal_text(prepared, "Work"))
+        apply_prepared(prepared, "remove")
+        self.assertEqual(
+            [uid for uid, _rid, _mod in client.removed], ["m1@example.org", copy.uid]
+        )
+
+    def test_cancellation_with_only_copies_left(self) -> None:
+        from post.mail.calendar_write import apply_prepared
+
+        copy = link_copy(plain(invite(FIRST, uid="random-9")), "m1@example.org")
+        client = FakeClient([copy])
+        cancel = invite("DTSTART:20260730T150000Z\n", method="CANCEL", seq=2, title="Renamed")
+        prepared = self._prepare(client, cancel)
+        self.assertIsNone(prepared.existing)
+        self.assertEqual(next_step(prepared.invite, prepared.plan), NEXT_CONFIRM_REMOVE)
+        self.assertIn("has a copy of it", removal_text(prepared, "Work"))
+        apply_prepared(prepared, "remove")
+        self.assertEqual([uid for uid, _rid, _mod in client.removed], ["random-9"])
+
+    def test_occurrence_cancel_removes_only_copies_of_that_occurrence(self) -> None:
+        aug10 = link_copy(plain(invite(FIRST, uid="c10")), "s1@x", "2026-08-10T08:00:00+00:00")
+        aug17 = link_copy(plain(invite(FIRST, uid="c17")), "s1@x", "2026-08-17T08:00:00+00:00")
+        whole = link_copy(plain(invite(FIRST, uid="call")), "s1@x")
+        cancel = invite(
+            "RECURRENCE-ID:20260810T080000Z\nDTSTART:20260810T080000Z\n",
+            method="CANCEL",
+            uid="s1@x",
+            title="Weekly",
+        )
+        prepared = self._prepare(FakeClient([aug10, aug17, whole]), cancel)
+        self.assertEqual([c.uid for c in prepared.copies], ["c10"])
 
 
 class ViewerZoneTests(unittest.TestCase):

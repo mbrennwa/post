@@ -35,6 +35,10 @@ from post.mail.calendar_invite import (
 )
 
 STAMP_PROP = "X-POST-INVITE"
+# A copy made with "Add as New Event" has its own UID; these name the meeting
+# (and occurrence) it belongs to, so a cancellation removes it too.
+MEETING_UID_PROP = "X-POST-MEETING-UID"
+MEETING_RID_PROP = "X-POST-MEETING-RID"
 
 FIELD_ORDER = ("title", "when", "place", "link", "notes")
 FIELD_LABELS = {
@@ -386,6 +390,39 @@ def stamp_new_event(event: VEvent, invite: dict[str, Any]) -> VEvent:
         stamp.fields[key] = _fingerprint(field_value(event, key))
     _write_stamp(out, stamp)
     return out
+
+
+# --- copies of a meeting ------------------------------------------------------------
+
+
+def _escape_text(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+        .replace("\n", "\\n")
+    )
+
+
+def link_copy(event: VEvent, meeting_uid: str, recurrence_id: str | None = None) -> VEvent:
+    """Mark *event* as a copy of the meeting *meeting_uid* (#586)."""
+    out = event.copy()
+    out.set(MEETING_UID_PROP, "", _escape_text(meeting_uid))
+    if recurrence_id:
+        out.set(MEETING_RID_PROP, "", _escape_text(recurrence_id))
+    return out
+
+
+def is_copy_of(event: VEvent, meeting_uid: str, recurrence_id: str | None = None) -> bool:
+    """True for a copy of the meeting; for an occurrence, of that occurrence.
+
+    Cancelling the whole meeting (no *recurrence_id*) covers every copy.
+    """
+    if not meeting_uid or event.text(MEETING_UID_PROP) != meeting_uid:
+        return False
+    if not recurrence_id:
+        return True
+    return same_instant(event.text(MEETING_RID_PROP) or None, recurrence_id)
 
 
 # --- planning ---------------------------------------------------------------------

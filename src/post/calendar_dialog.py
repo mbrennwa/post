@@ -57,7 +57,7 @@ def default_calendar_index(
 NEXT_CREATE = "create"  # not in the calendar: add it
 NEXT_NOT_FOUND = "not_found"  # a cancellation for a meeting not in the calendar
 NEXT_UP_TO_DATE = "up_to_date"
-NEXT_OLDER = "older"  # the calendar has a newer version: offer a copy only
+NEXT_OLDER = "older"  # the calendar has a newer version: just say so
 NEXT_OLDER_CANCEL = "older_cancel"  # cancellation older than the calendar's version
 NEXT_REVIEW = "review"  # show the changes: Update / Add as New Event / Cancel
 NEXT_CONFIRM_REMOVE = "confirm_remove"
@@ -74,6 +74,22 @@ def next_step(invite: dict[str, Any], plan: UpdatePlan | None) -> str:
     if plan.status == UP_TO_DATE:
         return NEXT_UP_TO_DATE
     return NEXT_REVIEW
+
+
+def removal_text(prepared: PreparedInvite, calendar_name: str) -> str:
+    """Confirmation text for removing a cancelled meeting and its copies."""
+    lines = [f"The organizer cancelled this meeting. Remove it from {calendar_name}?"]
+    if prepared.existing is not None:
+        lines.append(describe_event(prepared.existing.event))
+    count = len(prepared.copies)
+    if count:
+        noun = "a copy" if count == 1 else f"{count} copies"
+        if prepared.existing is not None:
+            lines.append(f"Also removes {noun} added with “Add as New Event”.")
+        else:
+            lines.append(describe_event(prepared.copies[0]))
+            lines.append(f"The calendar has {noun} of it, added with “Add as New Event”.")
+    return "\n".join(lines)
 
 
 def _one_line(text: str, limit: int = 160) -> str:
@@ -332,8 +348,11 @@ class AddToCalendarDialog:
                 target,
                 prepared,
                 heading="Newer Version in Calendar",
-                body=f"{name} already has a newer version of this meeting.",
-                responses=[("cancel", "Cancel"), ("create", "Add as New Event")],
+                body=(
+                    f"{name} already has a newer version of this meeting, "
+                    "so this older invite was not added."
+                ),
+                responses=[("cancel", "OK")],
             )
         elif step == NEXT_OLDER_CANCEL:
             self._ask(
@@ -346,15 +365,12 @@ class AddToCalendarDialog:
                 ),
                 responses=[("cancel", "OK")],
             )
-        elif step == NEXT_CONFIRM_REMOVE and existing is not None:
+        elif step == NEXT_CONFIRM_REMOVE:
             self._ask(
                 target,
                 prepared,
                 heading="Remove from Calendar?",
-                body=(
-                    f"The organizer cancelled this meeting. Remove it from {name}?\n"
-                    f"{describe_event(existing.event)}"
-                ),
+                body=removal_text(prepared, name),
                 responses=[("cancel", "Cancel"), ("remove", "Remove")],
             )
         elif existing is not None and prepared.plan is not None:
