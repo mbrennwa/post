@@ -8731,18 +8731,29 @@ class MailService:
             return [], unread, "local"
         backend = self._backend_for_account(account_uid)
         messages: list[dict] = []
+        skipped = 0
         for uid in matched_uids:
             info = folder_get_message_info(folder, uid)
             if info is None:
+                skipped += 1
                 continue
             try:
                 messages.append(
                     message_info_to_dict(info, uid=uid, backend=backend)
                 )
             except (OSError, OverflowError, ValueError):
+                skipped += 1
                 log.debug(
                     "Skipping search hit %s in %r", uid, folder_name, exc_info=True
                 )
+        if skipped:
+            # Never drop hits silently (#621).
+            log.warning(
+                "Search skipped %d hit(s) in %s/%s without usable message info",
+                skipped,
+                account_uid[:8],
+                folder_name,
+            )
         messages = sort_messages_newest_first(messages)
         if on_matches is not None and messages:
             for start in range(0, len(messages), SEARCH_MATCH_BATCH_SIZE):

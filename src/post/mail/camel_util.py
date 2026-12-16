@@ -510,7 +510,29 @@ def folder_search_uids(
     matches = _folder_search_sync(folder, expression, cancellable)
     if cancellable is not None and cancellable.is_cancelled():
         return []
-    return _align_uids_to_scope(matches, scope_uids)
+    aligned = _align_uids_to_scope(matches, scope_uids)
+    wanted = len(set(matches))
+    if len(aligned) < wanted:
+        # The summary can grow between reading the UID list and the search:
+        # IMAP IDLE and the background refresh add messages from Camel's own
+        # threads (#659, #624). Read the list again rather than drop those
+        # hits silently (#621).
+        aligned = _align_uids_to_scope(matches, folder_get_uids(folder))
+        if len(aligned) < wanted:
+            log.warning(
+                "Search dropped %d hit(s) in %r that are not in the folder "
+                "summary",
+                wanted - len(aligned),
+                _folder_display_name(folder),
+            )
+    return aligned
+
+
+def _folder_display_name(folder: Any) -> str:
+    try:
+        return str(folder.get_full_name() or "")
+    except Exception:
+        return ""
 
 
 def folder_search_all_uids(
