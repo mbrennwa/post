@@ -6,14 +6,23 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
-from post.mail.calendar_invite import build_vevent_ics, is_cancellation
+from post.mail.calendar_invite import (
+    _parse_iso_datetime_string,
+    build_vevent_ics,
+    is_cancellation,
+)
 from post.mail.calendar_update import (
+    FALLBACK_WINDOW,
+    REMOVE,
     UpdatePlan,
     VEvent,
     apply_update,
+    is_copy_of,
+    link_copy,
     occurrence_from_series,
     pick_fallback,
     plan_cancel,
@@ -310,6 +319,8 @@ class PreparedInvite:
     existing: ExistingEvent | None
     # None when the meeting is not in the calendar.
     plan: UpdatePlan | None
+    # Cancellation only: copies made with "Add as New Event", removed too.
+    copies: list[VEvent] = field(default_factory=list)
 
 
 def prepare_invite(
@@ -342,18 +353,60 @@ def prepare_invite(
                 check_version=not existing.new_occurrence,
                 trust_event_sequence=trust,
             )
-    return PreparedInvite(calendar_uid, dict(invite), client, existing, plan)
+    copies: list[VEvent] = []
+    if is_cancellation(invite) and (plan is None or plan.status == REMOVE):
+        copies = find_meeting_copies(client, invite)
+        if plan is None and copies:
+            plan = UpdatePlan(REMOVE)
+    return PreparedInvite(calendar_uid, dict(invite), client, existing, plan, copies)
+
+
+def _sexp_time(value: datetime) -> str:
+    return _sexp_string(value.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+
+
+def find_meeting_copies(client: Any, invite: dict[str, Any]) -> list[VEvent]:
+    """Events that are copies of the invite's meeting (or occurrence)."""
+    uid = str(invite.get("uid") or "").strip()
+    if not uid:
+        return []
+    recurrence_id = str(invite.get("recurrence_id") or "").strip() or None
+    sexp = "#t"
+    around = _parse_iso_datetime_string(str(recurrence_id or invite.get("start") or ""))
+    if around is not None:
+        if around.tzinfo is None:
+            around = around.astimezone()
+        sexp = (
+            f"(occur-in-time-range? (make-time {_sexp_time(around - FALLBACK_WINDOW)}) "
+            f"(make-time {_sexp_time(around + FALLBACK_WINDOW)}))"
+        )
+    ok, components = client.get_object_list_sync(sexp, None)
+    if not ok:
+        return []
+    copies: list[VEvent] = []
+    for component in components or []:
+        text = component.as_ical_string() if hasattr(component, "as_ical_string") else None
+        for event in VEvent.all_from_text(text or ""):
+            if event.uid != uid and is_copy_of(event, uid, recurrence_id):
+                copies.append(event)
+    return copies
 
 
 def _create(client: Any, invite: dict[str, Any], *, fresh_uid: bool) -> None:
     if not invite.get("start"):
         raise ValueError("Choose a start date/time before adding to a calendar")
     invite = dict(invite)
-    if fresh_uid or invite.get("recurrence_id"):
+    meeting_uid = str(invite.get("uid") or "").strip()
+    recurrence_id = str(invite.get("recurrence_id") or "").strip() or None
+    copy = bool(meeting_uid) and (fresh_uid or recurrence_id is not None)
+    if copy:
         # A copy next to the existing event, or a lone occurrence, must not
         # take the meeting's UID: the calendar would reject or merge it.
         invite.pop("uid", None)
     event = stamp_new_event(VEvent.from_text(build_vevent_ics(invite)), invite)
+    if copy:
+        # ...but it remembers the meeting, so a cancellation finds it.
+        event = link_copy(event, meeting_uid, recurrence_id)
     if not hasattr(client, "create_object_sync"):
         raise RuntimeError("Calendar client cannot create events")
     try:
@@ -381,6 +434,9 @@ def apply_prepared(
         _create(client, invite, fresh_uid=existing is not None and existing.match == "uid")
         log.info("Added invite %r to calendar %s", invite.get("title"), prepared.calendar_uid)
         return
+    if action == "remove":
+        _remove(prepared)
+        return
     if existing is None:
         raise RuntimeError("The meeting is not in this calendar")
     if action == "update":
@@ -398,7 +454,19 @@ def apply_prepared(
             ", ".join(sorted(selected)) or "version only",
         )
         return
-    if action == "remove":
+    raise ValueError(f"Unknown calendar action: {action!r}")
+
+
+def _remove(prepared: PreparedInvite) -> None:
+    """Remove the cancelled meeting (or occurrence) and its copies."""
+    from gi.repository import ECal
+
+    client = prepared.client
+    invite = prepared.invite
+    existing = prepared.existing
+    if existing is None and not prepared.copies:
+        raise RuntimeError("The meeting is not in this calendar")
+    if existing is not None:
         recurrence_id = str(invite.get("recurrence_id") or "").strip()
         uid = existing.reference.uid
         if recurrence_id:
@@ -409,9 +477,15 @@ def apply_prepared(
             ok = client.remove_object_sync(uid, None, ECal.ObjModType.ALL, _flags(), None)
         if not ok:
             raise RuntimeError("Calendar did not remove the event")
-        log.info("Removed %r from calendar %s", invite.get("title"), prepared.calendar_uid)
-        return
-    raise ValueError(f"Unknown calendar action: {action!r}")
+    for copy in prepared.copies:
+        if not client.remove_object_sync(copy.uid, None, ECal.ObjModType.ALL, _flags(), None):
+            raise RuntimeError("Calendar did not remove a copy of the event")
+    log.info(
+        "Removed %r from calendar %s (%d copies)",
+        invite.get("title"),
+        prepared.calendar_uid,
+        len(prepared.copies),
+    )
 
 
 def add_invite_to_calendar(
